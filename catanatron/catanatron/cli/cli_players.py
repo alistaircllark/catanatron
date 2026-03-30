@@ -8,7 +8,9 @@ from catanatron.players.value import ValueFunctionPlayer
 from catanatron.players.minimax import AlphaBetaPlayer, SameTurnAlphaBetaPlayer
 from catanatron.players.search import VictoryPointPlayer
 from catanatron.players.mcts import MCTSPlayer
+from catanatron.players.heuristic_mcts import HeuristicMCTSPlayer
 from catanatron.players.playouts import GreedyPlayoutsPlayer
+from catanatron.players.smart_iterative import SmartIterativePlayer
 
 
 # Player must have a CODE, NAME, DESCRIPTION, CLASS.
@@ -63,6 +65,18 @@ CLI_PLAYERS = [
         "SameTurnAlphaBetaPlayer",
         "AlphaBeta but searches only within turn",
         SameTurnAlphaBetaPlayer,
+    ),
+    CliPlayer(
+        "HM",
+        "HeuristicMCTSPlayer",
+        "MCTS with a heuristic playout function that favors building settlements, cities, and dev cards instead of pure randomness. First param is NUM_SIMULATIONS.",
+        HeuristicMCTSPlayer,
+    ),
+    CliPlayer(
+        "SI",
+        "SmartIterativePlayer",
+        "Uses Iterative Deepening ExpectiMax with a finely-tuned value function to search as deeply as possible within a time budget. First param is TIME_BUDGET_SECS (default 1.5).",
+        SmartIterativePlayer,
     ),
 ]
 

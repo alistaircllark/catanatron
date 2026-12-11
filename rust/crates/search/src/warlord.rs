@@ -529,12 +529,23 @@ pub fn warlord_search(
     root: &Position,
     config: WarlordConfig,
 ) -> WarlordResult {
-    let started = Instant::now();
-    let root_player = root.actor;
     let mut root_actions = Vec::with_capacity(64);
     warlord_prune(context, root, &mut root_actions);
+    warlord_search_candidates(context, root, &root_actions, config)
+}
 
-    if root_actions.is_empty() {
+/// Runs Warlord's own-turn iterative-deepening expectimax search restricted to `candidates`
+/// at the root (inner nodes still expand `warlord_prune`).
+pub fn warlord_search_candidates(
+    context: &GameContext,
+    root: &Position,
+    candidates: &[Action],
+    config: WarlordConfig,
+) -> WarlordResult {
+    let started = Instant::now();
+    let root_player = root.actor;
+
+    if candidates.is_empty() {
         return WarlordResult {
             action: None,
             value: warlord_value(context, root, root_player),
@@ -544,9 +555,9 @@ pub fn warlord_search(
             },
         };
     }
-    if root_actions.len() == 1 {
+    if candidates.len() == 1 {
         return WarlordResult {
-            action: Some(root_actions[0]),
+            action: Some(candidates[0]),
             value: warlord_value(context, root, root_player),
             stats: WarlordStats {
                 completed_depth: 1,
@@ -562,12 +573,15 @@ pub fn warlord_search(
     let deadline = started + config.budget;
     let mut stats = WarlordStats::default();
     let mut outcomes = Vec::with_capacity(16);
+    let mut leaf = |ctx: &GameContext, pos: &Position, player: PlayerId| {
+        warlord_value(ctx, pos, player)
+    };
 
     // Depth 1 always completes (no timeout check) so we never fall back to an arbitrary move.
     stats.attempted_depth = 1;
-    let mut scored: Vec<(f64, Action)> = Vec::with_capacity(root_actions.len());
-    for &action in &root_actions {
-        let score = q_value(
+    let mut scored: Vec<(f64, Action)> = Vec::with_capacity(candidates.len());
+    for &action in candidates {
+        let score = q_value_inner(
             context,
             root,
             action,
@@ -577,6 +591,7 @@ pub fn warlord_search(
             None,
             &mut stats,
             &mut outcomes,
+            &mut leaf,
         )
         .expect("depth 1 has no deadline");
         scored.push((score, action));
@@ -595,7 +610,7 @@ pub fn warlord_search(
         scored.clear();
         let mut timed_out = false;
         for &action in &ordered {
-            match q_value(
+            match q_value_inner(
                 context,
                 root,
                 action,
@@ -605,6 +620,7 @@ pub fn warlord_search(
                 Some(deadline),
                 &mut stats,
                 &mut outcomes,
+                &mut leaf,
             ) {
                 Ok(score) => scored.push((score, action)),
                 Err(Timeout) => {
@@ -632,7 +648,118 @@ pub fn warlord_search(
     }
 }
 
+/// Evaluates Warlord's expectimax Q-value for `action` at `depth` (no deadline) using a
+/// caller-supplied leaf value function.
 #[allow(clippy::too_many_arguments)]
+pub fn warlord_q_value_with_leaf<F>(
+    context: &GameContext,
+    position: &Position,
+    action: Action,
+    depth: u8,
+    root_player: PlayerId,
+    beam: usize,
+    stats: &mut WarlordStats,
+    outcomes: &mut Vec<WeightedOutcome>,
+    leaf: &mut F,
+) -> f64
+where
+    F: FnMut(&GameContext, &Position, PlayerId) -> f64,
+{
+    q_value_inner(
+        context,
+        position,
+        action,
+        depth.max(1),
+        root_player,
+        beam.max(1),
+        None,
+        stats,
+        outcomes,
+        leaf,
+    )
+    .expect("no deadline cannot time out")
+}
+
+/// Expands `action` into `(probability, after_state)` pairs using Warlord's exact chance
+/// semantics (11 dice sums, victim-hand theft weights, unseen dev-card pool).
+pub fn warlord_after_states(
+    context: &GameContext,
+    position: &Position,
+    action: Action,
+    out: &mut Vec<(f64, Position)>,
+) {
+    out.clear();
+    let mut child = *position;
+    let actor = child.actor;
+    let transition = apply_checked_with_context(&mut child, context, actor, action)
+        .expect("generated action must apply");
+    if transition.status != Status::Chance {
+        out.push((1.0, child));
+        return;
+    }
+
+    let Phase::Chance { actor, kind } = child.phase else {
+        unreachable!("Status::Chance implies Phase::Chance");
+    };
+
+    match kind {
+        ChanceKind::Dice => {
+            for (first, second, weight) in DICE_SUM_OUTCOMES {
+                let mut outcome_child = child;
+                apply_outcome_checked_with_context(
+                    &mut outcome_child,
+                    context,
+                    Outcome::Dice { first, second },
+                )
+                .expect("dice sum outcome must apply");
+                out.push((f64::from(weight) / 36.0, outcome_child));
+            }
+        }
+        ChanceKind::Theft { .. } => {
+            let mut outcomes = Vec::with_capacity(8);
+            let total_weight = enumerate_outcomes(&child, &mut outcomes);
+            let denom = f64::from(total_weight.max(1));
+            for entry in &outcomes {
+                if let Outcome::StolenResource(resource) = entry.outcome {
+                    let mut outcome_child = child;
+                    apply_outcome_checked_with_context(
+                        &mut outcome_child,
+                        context,
+                        Outcome::StolenResource(resource),
+                    )
+                    .expect("theft outcome must apply");
+                    out.push((f64::from(entry.weight) / denom, outcome_child));
+                }
+            }
+        }
+        ChanceKind::DevelopmentCard => {
+            let mut unseen = [0_u16; 5];
+            for card in DevelopmentCard::ALL {
+                let idx = card.index();
+                let mut c = u16::from(child.dev_bank[idx]);
+                for raw in 0..child.player_count {
+                    if raw != actor.get() {
+                        c += u16::from(child.players[usize::from(raw)].dev[idx]);
+                    }
+                }
+                unseen[idx] = c;
+            }
+            let total_weight: u16 = unseen.iter().sum();
+            let denom = f64::from(total_weight.max(1));
+            for card in DevelopmentCard::ALL {
+                let weight = unseen[card.index()];
+                if weight == 0 {
+                    continue;
+                }
+                let outcome_child = apply_hypothetical_dev_draw(&child, context, actor, card);
+                out.push((f64::from(weight) / denom, outcome_child));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn q_value(
     context: &GameContext,
     position: &Position,
@@ -644,12 +771,45 @@ fn q_value(
     stats: &mut WarlordStats,
     outcomes: &mut Vec<WeightedOutcome>,
 ) -> Result<f64, Timeout> {
+    let mut leaf = |ctx: &GameContext, pos: &Position, player: PlayerId| {
+        warlord_value(ctx, pos, player)
+    };
+    q_value_inner(
+        context,
+        position,
+        action,
+        depth,
+        root_player,
+        beam,
+        deadline,
+        stats,
+        outcomes,
+        &mut leaf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q_value_inner<F>(
+    context: &GameContext,
+    position: &Position,
+    action: Action,
+    depth: u8,
+    root_player: PlayerId,
+    beam: usize,
+    deadline: Option<Instant>,
+    stats: &mut WarlordStats,
+    outcomes: &mut Vec<WeightedOutcome>,
+    leaf: &mut F,
+) -> Result<f64, Timeout>
+where
+    F: FnMut(&GameContext, &Position, PlayerId) -> f64,
+{
     let mut child = *position;
     let actor = child.actor;
     let transition = apply_checked_with_context(&mut child, context, actor, action)
         .expect("generated action must apply");
     if transition.status != Status::Chance {
-        return v_value(
+        return v_value_inner(
             context,
             &child,
             depth - 1,
@@ -658,6 +818,7 @@ fn q_value(
             deadline,
             stats,
             outcomes,
+            leaf,
         );
     }
 
@@ -677,7 +838,7 @@ fn q_value(
                 )
                 .expect("dice sum outcome must apply");
                 stats.chance_children += 1;
-                let value = v_value(
+                let value = v_value_inner(
                     context,
                     &outcome_child,
                     depth - 1,
@@ -686,6 +847,7 @@ fn q_value(
                     deadline,
                     stats,
                     outcomes,
+                    leaf,
                 )?;
                 total += (f64::from(weight) / 36.0) * value;
             }
@@ -713,7 +875,7 @@ fn q_value(
                 )
                 .expect("theft outcome must apply");
                 stats.chance_children += 1;
-                let value = v_value(
+                let value = v_value_inner(
                     context,
                     &outcome_child,
                     depth - 1,
@@ -722,6 +884,7 @@ fn q_value(
                     deadline,
                     stats,
                     outcomes,
+                    leaf,
                 )?;
                 total += (f64::from(weight) / denom) * value;
             }
@@ -751,7 +914,7 @@ fn q_value(
                 }
                 let outcome_child = apply_hypothetical_dev_draw(&child, context, actor, card);
                 stats.chance_children += 1;
-                let value = v_value(
+                let value = v_value_inner(
                     context,
                     &outcome_child,
                     depth - 1,
@@ -760,6 +923,7 @@ fn q_value(
                     deadline,
                     stats,
                     outcomes,
+                    leaf,
                 )?;
                 total += (f64::from(weight) / denom) * value;
             }
@@ -833,7 +997,7 @@ fn apply_hypothetical_dev_draw(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn v_value(
+fn v_value_inner<F>(
     context: &GameContext,
     position: &Position,
     depth: u8,
@@ -842,7 +1006,11 @@ fn v_value(
     deadline: Option<Instant>,
     stats: &mut WarlordStats,
     outcomes: &mut Vec<WeightedOutcome>,
-) -> Result<f64, Timeout> {
+    leaf: &mut F,
+) -> Result<f64, Timeout>
+where
+    F: FnMut(&GameContext, &Position, PlayerId) -> f64,
+{
     stats.nodes += 1;
     if let Some(limit) = deadline {
         if Instant::now() >= limit {
@@ -855,20 +1023,20 @@ fn v_value(
         || position.actor != root_player
     {
         stats.leaf_evals += 1;
-        return Ok(warlord_value(context, position, root_player));
+        return Ok(leaf(context, position, root_player));
     }
 
     let mut actions = Vec::with_capacity(64);
     warlord_prune(context, position, &mut actions);
     if actions.is_empty() {
         stats.leaf_evals += 1;
-        return Ok(warlord_value(context, position, root_player));
+        return Ok(leaf(context, position, root_player));
     }
 
     if depth == 1 {
         let mut best = f64::NEG_INFINITY;
         for &action in &actions {
-            let val = q_value(
+            let val = q_value_inner(
                 context,
                 position,
                 action,
@@ -878,6 +1046,7 @@ fn v_value(
                 deadline,
                 stats,
                 outcomes,
+                leaf,
             )?;
             if val > best {
                 best = val;
@@ -889,7 +1058,7 @@ fn v_value(
     if actions.len() > beam {
         let mut prescored: Vec<(f64, Action)> = Vec::with_capacity(actions.len());
         for &action in &actions {
-            let val = q_value(
+            let val = q_value_inner(
                 context,
                 position,
                 action,
@@ -899,6 +1068,7 @@ fn v_value(
                 deadline,
                 stats,
                 outcomes,
+                leaf,
             )?;
             prescored.push((val, action));
         }
@@ -909,7 +1079,7 @@ fn v_value(
 
     let mut best = f64::NEG_INFINITY;
     for &action in &actions {
-        let val = q_value(
+        let val = q_value_inner(
             context,
             position,
             action,
@@ -919,6 +1089,7 @@ fn v_value(
             deadline,
             stats,
             outcomes,
+            leaf,
         )?;
         if val > best {
             best = val;

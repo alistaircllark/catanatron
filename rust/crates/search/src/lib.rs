@@ -22,7 +22,8 @@ mod flat;
 mod warlord;
 pub use batch::{rollout_many, Batch, BatchError};
 pub use warlord::{
-    visible_victory_points, warlord_prune, warlord_search, warlord_value, warlord_value_terms,
+    visible_victory_points, warlord_after_states, warlord_prune, warlord_q_value_with_leaf,
+    warlord_search, warlord_search_candidates, warlord_value, warlord_value_terms,
     warlord_value_with_weights, winning_player, WarlordConfig, WarlordResult, WarlordStats,
     WarlordTerms, WarlordWeights, WARLORD_DEFAULT_BEAM, WARLORD_DEFAULT_MAX_DEPTH, WARLORD_WEIGHTS,
     WIN_VALUE,

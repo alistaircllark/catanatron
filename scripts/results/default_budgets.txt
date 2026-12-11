@@ -1,0 +1,52 @@
+Wed Nov 25 00:06:35 PST 2026
+== WARLORD:1.5 vs OVERLORD:1.9
+Results
+  WARLORD:1.5          wins   29 ( 90.6% ±10.1%)  avg VP  9.78
+  OVERLORD:1.9         wins    3 (  9.4% ±10.1%)  avg VP  5.62
+== WARLORD:1.5 vs EI:1.9
+Results
+  WARLORD:1.5          wins   28 ( 87.5% ±11.5%)  avg VP  9.53
+  EI:1.9               wins    4 ( 12.5% ±11.5%)  avg VP  5.03
+Wed Nov 25 00:16:32 PST 2026
+Wed Nov 25 00:16:58 PST 2026
+== 4p default budgets
+Results
+  WARLORD:1.5          wins   17 ( 53.1% ±17.3%)  avg VP  8.19
+  OVERLORD:1.9         wins    5 ( 15.6% ±12.6%)  avg VP  6.38
+  EI:1.9               wins    4 ( 12.5% ±11.5%)  avg VP  5.84
+  SI:1.5               wins    6 ( 18.8% ±13.5%)  avg VP  5.75
+  draws/turn-limit     0
+Wed Nov 25 00:26:59 PST 2026
+== 4p default budgets, batch 2
+Results
+  WARLORD:1.5          wins   38 ( 59.4% ±12.0%)  avg VP  8.83
+  OVERLORD:1.9         wins    6 (  9.4% ± 7.1%)  avg VP  5.64
+  EI:1.9               wins    7 ( 10.9% ± 7.6%)  avg VP  5.41
+  SI:1.5               wins   13 ( 20.3% ± 9.9%)  avg VP  6.28
+  draws/turn-limit     0
+Wed Nov 25 00:46:17 PST 2026
+== WARLORD:1.5 vs SI:1.5
+Results
+  WARLORD:1.5          wins   26 ( 81.2% ±13.5%)  avg VP  9.31
+  SI:1.5               wins    6 ( 18.8% ±13.5%)  avg VP  5.81
+== WARLORD:1.5 vs AB:2:True:C
+Results
+  WARLORD:1.5          wins   21 ( 65.6% ±16.5%)  avg VP  8.56
+  AB:2:True:C          wins   11 ( 34.4% ±16.5%)  avg VP  6.88
+Wed Nov 25 00:54:37 PST 2026
+Results
+  WARLORD:1.5          wins   40 ( 83.3% ±10.5%)  avg VP  9.46
+  AB:2:True:C          wins    8 ( 16.7% ±10.5%)  avg VP  5.88
+== 4p default budgets, batch 3
+Results
+  WARLORD:1.5          wins   33 ( 51.6% ±12.2%)  avg VP  8.33
+  OVERLORD:1.9         wins   11 ( 17.2% ± 9.2%)  avg VP  5.92
+  EI:1.9               wins    8 ( 12.5% ± 8.1%)  avg VP  5.97
+  SI:1.5               wins   12 ( 18.8% ± 9.6%)  avg VP  5.83
+  draws/turn-limit     0
+Results
+  WARLORD:1.5          wins   22 ( 68.8% ±16.1%)  avg VP  8.81
+  OVERLORD:1.9         wins   10 ( 31.2% ±16.1%)  avg VP  6.41
+Results
+  WARLORD:1.5          wins   25 ( 78.1% ±14.3%)  avg VP  9.44
+  EI:1.9               wins    7 ( 21.9% ±14.3%)  avg VP  6.31

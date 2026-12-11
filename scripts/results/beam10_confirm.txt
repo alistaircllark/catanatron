@@ -1,0 +1,3 @@
+Results
+  WARLORD:0.1:10:6     wins  198 ( 49.5% ± 4.9%)  avg VP  8.02
+  WARLORD:0.1          wins  202 ( 50.5% ± 4.9%)  avg VP  8.11

@@ -11,6 +11,8 @@ from catanatron.players.mcts import MCTSPlayer
 from catanatron.players.heuristic_mcts import HeuristicMCTSPlayer
 from catanatron.players.playouts import GreedyPlayoutsPlayer
 from catanatron.players.smart_iterative import SmartIterativePlayer
+from catanatron.players.elite_iterative import EliteIterativePlayer
+from catanatron.players.warlord import WarlordPlayer
 
 
 # Player must have a CODE, NAME, DESCRIPTION, CLASS.
@@ -77,6 +79,18 @@ CLI_PLAYERS = [
         "SmartIterativePlayer",
         "Uses Iterative Deepening ExpectiMax with a finely-tuned value function to search as deeply as possible within a time budget. First param is TIME_BUDGET_SECS (default 1.5).",
         SmartIterativePlayer,
+    ),
+    CliPlayer(
+        "EI",
+        "EliteIterativePlayer",
+        "Improved SmartIterativePlayer with smarter root move ordering and adaptive time budgeting. First param is TIME_BUDGET_SECS (default 1.9).",
+        EliteIterativePlayer,
+    ),
+    CliPlayer(
+        "WL",
+        "WarlordPlayer",
+        "Own-turn expectimax planner with a plan-aware, leader-targeting value function. Params: TIME_BUDGET_SECS (default 1.5), BEAM (default 6), MAX_DEPTH (default 6).",
+        WarlordPlayer,
     ),
 ]
 

@@ -118,3 +118,29 @@ The train set (Stage 2) is the same pipeline, larger, run overnight.
 * Large data goes in `data/` (git-ignored). Put the scripts, the small model JSON and the logs in the repo.
 * A gate that fails is a valid result: write it up and stop, don't rescue it
   quietly.
+
+## Revision 2 (10 Dec 2026): QBench v2 after G0 failed
+
+G0 failed (docs/sage_experiments.md): on v1 QBench the rebuilt v1 net tied
+`hand`. Diagnosis: v1 QBench measured *depth-1 ranking over hand's own top-4*,
+so (a) hand's prefilter hid most blunders and (b) it never exercised the
+failure mode that matters, a learned leaf being exploited by multi-ply search.
+Fixed in advance, before any new numbers:
+
+* **Candidates**: the full `warlord_prune` menu, capped at 12 (if more, keep
+  hand's top 6 + 6 uniformly random others). Q by CRN rollouts as before.
+* **Evaluation inside search**: an evaluator picks its root action by
+  running Warlord expectimax at **depth 2** (and separately depth 3) with that
+  evaluator as the leaf, restricted to the candidates at the root.
+  Baseline = depth-2 `hand`.
+* **Ground truth that QBench must predict (G0b, new)**: actual play. In Rust,
+  4p 2v2 seat-rotated tournaments at fixed depth 2: `warlord(leaf=v1)` vs
+  `warlord(leaf=hand)`, 400 games. This shows whether the rebuilt v1 is
+  actually bad in play. If it is not bad in play, G0's premise fails for this v1 and the
+  validity check must use a leaf known to play badly (also include a
+  deliberately broken control: hand with `city_progress`/`settlement_progress`
+  zeroed, i.e. the stock-contender pathology).
+* **G0 v2 passes** iff, for every leaf X in {v1, broken-control}, the sign of
+  QBench-v2 regret(X) - regret(hand) at depth 2 matches the sign of its
+  tournament result vs hand, and both are significant. Otherwise QBench is not
+  predictive and we stop and use small tournaments directly (now cheap in Rust).

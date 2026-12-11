@@ -19,4 +19,11 @@ pub use rng::{derive_seed, SearchRng, StreamKind};
 pub use rollout::{rollout, rollout_until, RolloutLimits, RolloutResult, RolloutScratch};
 mod batch;
 mod flat;
+mod warlord;
 pub use batch::{rollout_many, Batch, BatchError};
+pub use warlord::{
+    visible_victory_points, warlord_prune, warlord_search, warlord_value, warlord_value_terms,
+    warlord_value_with_weights, winning_player, WarlordConfig, WarlordResult, WarlordStats,
+    WarlordTerms, WarlordWeights, WARLORD_DEFAULT_BEAM, WARLORD_DEFAULT_MAX_DEPTH, WARLORD_WEIGHTS,
+    WIN_VALUE,
+};

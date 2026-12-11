@@ -22,6 +22,7 @@ pub enum AgentKind {
     AlphaBeta,
     SameTurnAlphaBeta,
     Mcts,
+    Warlord,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +38,10 @@ impl AgentConfig {
         Self {
             kind,
             simulations: 25,
-            max_depth: 32,
+            max_depth: match kind {
+                AgentKind::Warlord => crate::WARLORD_DEFAULT_MAX_DEPTH,
+                _ => 32,
+            },
             budget: Duration::from_millis(20),
         }
     }
@@ -103,6 +107,17 @@ pub fn select_agent_action(
         .action
         .or_else(|| actions.first().copied()),
         AgentKind::Mcts => root_mcts(context, position, actions, config.simulations, seed),
+        AgentKind::Warlord => crate::warlord_search(
+            context,
+            position,
+            crate::WarlordConfig {
+                budget: config.budget,
+                beam: crate::WARLORD_DEFAULT_BEAM,
+                max_depth: config.max_depth,
+            },
+        )
+        .action
+        .or_else(|| actions.first().copied()),
     }
 }
 
@@ -304,6 +319,7 @@ mod tests {
             AgentKind::AlphaBeta,
             AgentKind::SameTurnAlphaBeta,
             AgentKind::Mcts,
+            AgentKind::Warlord,
         ] {
             let mut actions = Vec::new();
             let action = select_agent_action(

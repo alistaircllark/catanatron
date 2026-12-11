@@ -111,6 +111,7 @@ fn parse_kind(name: &str) -> Result<AgentKind, String> {
         "alphabeta" => Ok(AgentKind::AlphaBeta),
         "same-turn" => Ok(AgentKind::SameTurnAlphaBeta),
         "mcts" => Ok(AgentKind::Mcts),
+        "warlord" => Ok(AgentKind::Warlord),
         _ => Err(format!("unknown policy: {name}")),
     }
 }

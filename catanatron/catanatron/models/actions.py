@@ -88,7 +88,7 @@ def generate_playable_actions(state: State) -> List[Action]:
             actions.extend(maritime_trade_possibilities(state, color))
         return actions
     elif action_prompt == ActionPrompt.DISCARD:
-        return discard_possibilities(color)
+        return discard_possibilities(state, color)
     elif action_prompt == ActionPrompt.DECIDE_TRADE:
         actions = [Action(color, ActionType.REJECT_TRADE, state.current_trade)]
 
@@ -139,7 +139,8 @@ def year_of_plenty_possibilities(color, freqdeck: List[int]) -> List[Action]:
     return list(
         map(
             lambda cards: Action(color, ActionType.PLAY_YEAR_OF_PLENTY, tuple(cards)),
-            options,
+            # Sets of strings iterate in hash-seed order; sort for reproducibility.
+            sorted(options, key=lambda cards: [RESOURCES.index(c) for c in cards]),
         )
     )
 
@@ -241,7 +242,7 @@ def _robber_possibilities_without_friendly_robber(state, color) -> List[Action]:
         if len(to_steal_from) == 0:
             actions.append(Action(color, ActionType.MOVE_ROBBER, (coordinate, None)))
         else:
-            for enemy_color in to_steal_from:
+            for enemy_color in sorted(to_steal_from, key=lambda c: c.value):
                 actions.append(
                     Action(color, ActionType.MOVE_ROBBER, (coordinate, enemy_color))
                 )
@@ -278,24 +279,15 @@ def initial_road_possibilities(state, color) -> List[Action]:
     return [Action(color, ActionType.BUILD_ROAD, edge) for edge in buildable_edges]
 
 
-def discard_possibilities(color) -> List[Action]:
-    return [Action(color, ActionType.DISCARD, None)]
-    # TODO: Be robust to high dimensionality of DISCARD
-    # hand = player.resource_deck.to_array()
-    # num_cards = player.resource_deck.num_cards()
-    # num_to_discard = num_cards // 2
+def discard_possibilities(state: State, color) -> List[Action]:
+    if state.discard_counts[state.color_to_index[color]] <= 0:
+        return []
 
-    # num_possibilities = ncr(num_cards, num_to_discard)
-    # if num_possibilities > 100:  # if too many, just take first N
-    #     return [Action(player, ActionType.DISCARD, hand[:num_to_discard])]
-
-    # to_discard = itertools.combinations(hand, num_to_discard)
-    # return list(
-    #     map(
-    #         lambda combination: Action(player, ActionType.DISCARD, combination),
-    #         to_discard,
-    #     )
-    # )
+    return [
+        Action(color, ActionType.DISCARD_RESOURCE, resource)
+        for resource in RESOURCES
+        if player_num_resource_cards(state, color, resource) > 0
+    ]
 
 
 def ncr(n, r):
@@ -316,7 +308,10 @@ def maritime_trade_possibilities(state, color) -> List[Action]:
     )
 
     return list(
-        map(lambda t: Action(color, ActionType.MARITIME_TRADE, t), trade_offers)
+        map(
+            lambda t: Action(color, ActionType.MARITIME_TRADE, t),
+            sorted(trade_offers, key=lambda t: [r or "" for r in t]),
+        )
     )
 
 

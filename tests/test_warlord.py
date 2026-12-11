@@ -1,11 +1,14 @@
 from catanatron.game import Game, is_valid_action
 from catanatron.models.player import Color, RandomPlayer
-from catanatron.cli.cli_players import parse_cli_string
+from catanatron.players import register_builtins
+from catanatron.registry import REGISTRY
 from catanatron.players.warlord import WarlordPlayer, warlord_value_fn, WIN_VALUE
+
+register_builtins()
 
 
 def test_cli_string_registers_warlord():
-    players = parse_cli_string("WL:0.05:4:3,R")
+    players = REGISTRY.build_all("WL:0.05:4:3,R")
     assert isinstance(players[0], WarlordPlayer)
     assert players[0].time_budget_secs == 0.05
     assert players[0].beam == 4

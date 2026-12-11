@@ -31,7 +31,7 @@ DETERMINISTIC_ACTIONS = set(
         ActionType.PLAY_YEAR_OF_PLENTY,
         ActionType.PLAY_ROAD_BUILDING,
         ActionType.MARITIME_TRADE,
-        ActionType.DISCARD,  # for simplicity... ok if reality is slightly different
+        ActionType.DISCARD_RESOURCE,  # for simplicity... ok if reality is slightly different
         ActionType.PLAY_MONOPOLY,  # for simplicity... we assume good card-counting and bank is visible...
     ]
 )
@@ -45,7 +45,12 @@ def execute_deterministic(game, action):
 
 def execute_spectrum(game: Game, action: Action):
     """Returns [(game_copy, proba), ...] tuples for result of given action.
-    Result probas should add up to 1. Does not modify self"""
+    Result probas should add up to 1. Does not modify self.
+
+    Each outcome is passed to the engine as an action record, so the branch
+    really is that outcome: the engine ignores an outcome put in the action
+    itself, and would otherwise draw the real next dev card or roll fresh
+    dice."""
     if action.action_type in DETERMINISTIC_ACTIONS:
         return execute_deterministic(game, action)
     elif action.action_type == ActionType.BUY_DEVELOPMENT_CARD:
@@ -59,11 +64,20 @@ def execute_spectrum(game: Game, action: Action):
                 number = get_dev_cards_in_hand(game.state, color, card)
                 current_deck += [card] * number
 
-        for card in set(current_deck):
+        for card in sorted(set(current_deck)):
             option_action = Action(action.color, action.action_type, card)
             option_game = game.copy()
             try:
-                option_game.execute(option_action, validate_action=False)
+                deck = option_game.state.development_listdeck
+                if card not in deck:
+                    # From our seat the card could still be in the deck
+                    # (it is in an opponent's hidden hand): imagine it is.
+                    deck[-1] = card
+                option_game.execute(
+                    option_action,
+                    validate_action=False,
+                    action_record=ActionRecord(action=option_action, result=card),
+                )
             except Exception:
                 # ignore exceptions, since player might imagine impossible outcomes.
                 # ignoring means the value function of this node will be flattened,
@@ -78,7 +92,11 @@ def execute_spectrum(game: Game, action: Action):
 
             option_action = Action(action.color, action.action_type, outcome)
             option_game = game.copy()
-            option_game.execute(option_action, validate_action=False)
+            option_game.execute(
+                option_action,
+                validate_action=False,
+                action_record=ActionRecord(action=option_action, result=outcome),
+            )
             results.append((option_game, number_probability(roll)))
         return results
     elif action.action_type == ActionType.MOVE_ROBBER:
@@ -93,7 +111,10 @@ def execute_spectrum(game: Game, action: Action):
             # Nothing to steal
             return execute_deterministic(game, action)
 
-        for card in RESOURCES:
+        for i, card in enumerate(RESOURCES):
+            count = opponent_hand[i]
+            if count == 0:
+                continue
             option_action = Action(
                 action.color,
                 action.action_type,
@@ -101,18 +122,12 @@ def execute_spectrum(game: Game, action: Action):
             )
             option_action_record = ActionRecord(action=option_action, result=card)
             option_game = game.copy()
-            try:
-                option_game.execute(
-                    option_action,
-                    validate_action=False,
-                    action_record=option_action_record,
-                )
-            except Exception:
-                # ignore exceptions, since player might imagine impossible outcomes.
-                # ignoring means the value function of this node will be flattened,
-                # to the one before.
-                pass
-            results.append((option_game, 1 / 5.0))
+            option_game.execute(
+                option_action,
+                validate_action=False,
+                action_record=option_action_record,
+            )
+            results.append((option_game, count / opponent_hand_size))
         return results
     else:
         raise RuntimeError("Unknown ActionType " + str(action.action_type))

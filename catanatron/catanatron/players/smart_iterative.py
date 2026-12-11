@@ -1,5 +1,5 @@
+from dataclasses import dataclass
 import time
-import random
 
 from catanatron.game import Game
 from catanatron.models.player import Player
@@ -14,10 +14,22 @@ class SmartIterativePlayer(Player):
     Evaluates leaf states using the highly-optimized contender value function.
     First param is TIME_BUDGET_SECS.
     """
+    @dataclass(frozen=True)
+    class Params:
+        time_budget_secs: float = 1.5
+        use_pruning: bool = True
+
     def __init__(self, color, time_budget_secs=1.5, use_pruning=True):
-        super().__init__(color)
-        self.time_budget_secs = float(time_budget_secs)
-        self.use_pruning = str(use_pruning).lower() != "false"
+        if isinstance(time_budget_secs, self.Params):
+            params = time_budget_secs
+        else:
+            params = self.Params(
+                time_budget_secs=float(time_budget_secs),
+                use_pruning=str(use_pruning).lower() != "false",
+            )
+        super().__init__(color, params)
+        self.time_budget_secs = self.params.time_budget_secs
+        self.use_pruning = self.params.use_pruning
         self.value_fn = get_value_fn("contender_fn", None)
         self.deadline = 0
 
@@ -28,7 +40,7 @@ class SmartIterativePlayer(Player):
 
         self.deadline = time.time() + self.time_budget_secs
         
-        best_action = random.choice(actions)
+        best_action = game.state.random.choice(actions)
         
         # Iterative Deepening
         depth = 1

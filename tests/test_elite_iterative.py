@@ -1,11 +1,14 @@
 from catanatron.game import Game, is_valid_action
 from catanatron.models.player import Color, RandomPlayer
-from catanatron.cli.cli_players import parse_cli_string
+from catanatron.players import register_builtins
+from catanatron.registry import REGISTRY
 from catanatron.players.elite_iterative import EliteIterativePlayer
+
+register_builtins()
 
 
 def test_cli_string_registers_elite_iterative_player():
-    players = parse_cli_string("EI:0.05,R")
+    players = REGISTRY.build_all("EI:0.05,R")
 
     assert isinstance(players[0], EliteIterativePlayer)
     assert players[0].time_budget_secs == 0.05

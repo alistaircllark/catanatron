@@ -119,12 +119,13 @@ def build_opponent(color: Color, args):
     if args.opponent == "smart":
         return SmartIterativePlayer(color, args.smart_time_budget)
 
-    value_fn_builder_name = "C" if args.alphabeta_value_fn == "contender" else None
     return AlphaBetaPlayer(
         color,
-        args.alphabeta_depth,
-        args.alphabeta_pruning,
-        value_fn_builder_name,
+        AlphaBetaPlayer.Params(
+            depth=args.alphabeta_depth,
+            value_fn=args.alphabeta_value_fn,
+            prunning=args.alphabeta_pruning,
+        ),
     )
 
 

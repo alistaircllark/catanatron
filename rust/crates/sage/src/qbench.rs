@@ -11,7 +11,8 @@ use catanatron_core::{
 };
 use catanatron_search::{
     derive_seed, sample_outcome, warlord_after_states, warlord_prune, warlord_q_value_with_leaf,
-    warlord_value, RolloutLimits, SearchRng, StreamKind, WarlordStats, WARLORD_DEFAULT_BEAM,
+    warlord_value, warlord_value_with_weights, RolloutLimits, SearchRng, StreamKind, WarlordStats,
+    WarlordWeights, WARLORD_DEFAULT_BEAM, WARLORD_WEIGHTS,
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -22,6 +23,53 @@ use crate::features::{extract_sage_features, FEATURES_VERSION, SAGE_FEATURE_COUN
 use crate::serde_types::{ActionDto, RootReplay};
 
 pub const QBENCH_VERSION: &str = "qbench-v1";
+pub const QBENCH_V2_VERSION: &str = "qbench-v2";
+pub const FULL_MENU_CAP: usize = 12;
+pub const FULL_MENU_TOP_KEEP: usize = 6;
+
+/// Deliberately broken control leaf: Warlord hand weights with `city_progress = 0` and
+/// `settlement_progress = 0` (the stock-contender pathology).
+pub const BROKEN_WARLORD_WEIGHTS: WarlordWeights = WarlordWeights {
+    city_progress: 0.0,
+    settlement_progress: 0.0,
+    ..WARLORD_WEIGHTS
+};
+
+#[inline]
+pub fn broken_warlord_value(
+    context: &GameContext,
+    position: &Position,
+    player: PlayerId,
+) -> f64 {
+    warlord_value_with_weights(context, position, player, &BROKEN_WARLORD_WEIGHTS)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CandidateMenu {
+    /// Stage 1 / v1 menu: hand's top `(k - 1)` + 1 uniformly random other pruned action.
+    Top,
+    /// Stage 1b / v2 menu: full `warlord_prune` menu, capped at 12
+    /// (when `pruned.len() > 12`, keep hand's top 6 + 6 uniformly random others).
+    Full,
+}
+
+impl CandidateMenu {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "top" => Ok(Self::Top),
+            "full" => Ok(Self::Full),
+            other => Err(format!("invalid menu '{other}' (expected 'top' or 'full')")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Full => "full",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -105,6 +153,8 @@ pub struct QBenchCandidate {
 pub struct QBenchRootRecord {
     pub version: String,
     pub features_version: String,
+    #[serde(default)]
+    pub menu: Option<CandidateMenu>,
     pub split: QBenchSplit,
     pub root_id: usize,
     pub is_initial_placement: bool,
@@ -174,6 +224,21 @@ pub fn select_candidates(
     num_candidates: usize,
     rng: &mut impl RandomSource,
 ) -> (usize, Vec<SelectedCandidate>) {
+    select_candidates_with_menu(context, root, CandidateMenu::Top, num_candidates, rng)
+}
+
+/// Selects root candidates according to `menu`:
+/// - `CandidateMenu::Top`: hand's top `(num_candidates - 1)` + 1 uniformly random other action.
+/// - `CandidateMenu::Full`: the full `warlord_prune` menu, capped at `FULL_MENU_CAP` (12);
+///   when `pruned.len() > 12`, keeps hand's top `FULL_MENU_TOP_KEEP` (6) + 6 uniformly random
+///   others sampled without replacement.
+pub fn select_candidates_with_menu(
+    context: &GameContext,
+    root: &Position,
+    menu: CandidateMenu,
+    num_candidates: usize,
+    rng: &mut impl RandomSource,
+) -> (usize, Vec<SelectedCandidate>) {
     let mut pruned = Vec::with_capacity(64);
     warlord_prune(context, root, &mut pruned);
     let num_pruned = pruned.len();
@@ -199,8 +264,15 @@ pub fn select_candidates(
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let k = num_candidates.max(1);
-    if scored.len() <= k {
+    let (cap, top_n) = match menu {
+        CandidateMenu::Top => {
+            let k = num_candidates.max(1);
+            (k, k - 1)
+        }
+        CandidateMenu::Full => (FULL_MENU_CAP, FULL_MENU_TOP_KEEP),
+    };
+
+    if scored.len() <= cap {
         let out = scored
             .into_iter()
             .map(|(score, action)| SelectedCandidate {
@@ -212,8 +284,7 @@ pub fn select_candidates(
         return (num_pruned, out);
     }
 
-    let top_n = k - 1;
-    let mut out = Vec::with_capacity(k);
+    let mut out = Vec::with_capacity(cap);
     for &(score, action) in &scored[..top_n] {
         out.push(SelectedCandidate {
             action,
@@ -221,14 +292,19 @@ pub fn select_candidates(
             warlord_d1_score: score,
         });
     }
-    let rest = &scored[top_n..];
-    let pick = draw_bounded(rng, rest.len() as u64).expect("non-empty rest") as usize;
-    let (score, action) = rest[pick];
-    out.push(SelectedCandidate {
-        action,
-        is_random_extra: true,
-        warlord_d1_score: score,
-    });
+    let random_count = cap - top_n;
+    let mut rest = scored[top_n..].to_vec();
+    for i in 0..random_count {
+        let remaining = (rest.len() - i) as u64;
+        let pick = i + draw_bounded(rng, remaining).expect("non-empty rest") as usize;
+        rest.swap(i, pick);
+        let (score, action) = rest[i];
+        out.push(SelectedCandidate {
+            action,
+            is_random_extra: true,
+            warlord_d1_score: score,
+        });
+    }
     (num_pruned, out)
 }
 
@@ -395,7 +471,7 @@ pub fn extract_after_state_features(
         .collect()
 }
 
-/// Builds a full `QBenchRootRecord` (features + CRN rollouts) for a sampled root.
+/// Builds a full `QBenchRootRecord` (features + CRN rollouts) for a sampled root using the v1 menu.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_root_record(
     split: QBenchSplit,
@@ -408,11 +484,39 @@ pub fn evaluate_root_record(
     rollout_base_seed: u64,
     limits: RolloutLimits,
 ) -> QBenchRootRecord {
+    evaluate_root_record_with_menu(
+        split,
+        root_id,
+        context,
+        root,
+        replay,
+        CandidateMenu::Top,
+        num_candidates,
+        rollouts_per_candidate,
+        rollout_base_seed,
+        limits,
+    )
+}
+
+/// Builds a full `QBenchRootRecord` (features + CRN rollouts) for a sampled root with the chosen menu.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_root_record_with_menu(
+    split: QBenchSplit,
+    root_id: usize,
+    context: &GameContext,
+    root: &Position,
+    replay: RootReplay,
+    menu: CandidateMenu,
+    num_candidates: usize,
+    rollouts_per_candidate: usize,
+    rollout_base_seed: u64,
+    limits: RolloutLimits,
+) -> QBenchRootRecord {
     let root_player = root.actor;
     let mut cand_rng =
         SearchRng::from_seed(derive_seed(rollout_base_seed, root_id as u64, 99, StreamKind::Policy));
     let (num_pruned_actions, selected) =
-        select_candidates(context, root, num_candidates, &mut cand_rng);
+        select_candidates_with_menu(context, root, menu, num_candidates, &mut cand_rng);
 
     let mut root_feat_buf = [0.0_f64; SAGE_FEATURE_COUNT];
     extract_sage_features(context, root, root_player, &mut root_feat_buf);
@@ -460,9 +564,15 @@ pub fn evaluate_root_record(
         });
     }
 
+    let version = match menu {
+        CandidateMenu::Top => QBENCH_VERSION,
+        CandidateMenu::Full => QBENCH_V2_VERSION,
+    };
+
     QBenchRootRecord {
-        version: QBENCH_VERSION.to_string(),
+        version: version.to_string(),
         features_version: FEATURES_VERSION.to_string(),
+        menu: Some(menu),
         split,
         root_id,
         is_initial_placement: is_initial_placement(root.phase),
@@ -627,6 +737,21 @@ pub struct BootstrapCi {
     pub ci_low: f64,
     pub ci_high: f64,
     pub excludes_zero: bool,
+}
+
+/// Wilson score 95% confidence interval for a binomial proportion.
+pub fn wilson_ci95(wins: u64, games: u64) -> (f64, f64) {
+    if games == 0 {
+        return (0.0, 0.0);
+    }
+    let z = 1.959_963_984_540_054_f64;
+    let n = games as f64;
+    let p = wins as f64 / n;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / n;
+    let center = (p + z2 / (2.0 * n)) / denom;
+    let half = (z / denom) * ((p * (1.0 - p) / n) + (z2 / (4.0 * n * n))).sqrt();
+    ((center - half).max(0.0), (center + half).min(1.0))
 }
 
 pub fn paired_bootstrap_ci(diffs: &[f64], n_resamples: usize, seed: u64) -> BootstrapCi {
@@ -890,5 +1015,99 @@ mod tests {
                 split_master_seed(QBenchSplit::Test, s)
             );
         }
+    }
+
+    #[test]
+    fn full_menu_keeps_top6_plus_6_distinct_random_when_gt_12() {
+        let (context, pos) =
+            initialize_base(4, NumberPlacement::OfficialSpiral, 123, 0).unwrap();
+        // Initial settlement placement on BASE has > 12 pruned vertices.
+        let mut rng_a = SearchRng::from_seed(derive_seed(42, 0, 0, StreamKind::Policy));
+        let (num_pruned, sel_a) =
+            select_candidates_with_menu(&context, &pos, CandidateMenu::Full, 5, &mut rng_a);
+        assert!(num_pruned > FULL_MENU_CAP, "expected > 12 pruned, got {num_pruned}");
+        assert_eq!(sel_a.len(), FULL_MENU_CAP);
+
+        // Top 6 have is_random_extra == false and descending scores.
+        for i in 0..FULL_MENU_TOP_KEEP {
+            assert!(!sel_a[i].is_random_extra);
+            if i > 0 {
+                assert!(sel_a[i - 1].warlord_d1_score >= sel_a[i].warlord_d1_score);
+            }
+        }
+        // Remaining 6 have is_random_extra == true.
+        for item in &sel_a[FULL_MENU_TOP_KEEP..] {
+            assert!(item.is_random_extra);
+        }
+        // All 12 selected actions are distinct.
+        for i in 0..sel_a.len() {
+            for j in (i + 1)..sel_a.len() {
+                assert_ne!(sel_a[i].action, sel_a[j].action);
+            }
+        }
+
+        // Same seed is deterministic.
+        let mut rng_a2 = SearchRng::from_seed(derive_seed(42, 0, 0, StreamKind::Policy));
+        let (_, sel_a2) =
+            select_candidates_with_menu(&context, &pos, CandidateMenu::Full, 5, &mut rng_a2);
+        let actions_a: Vec<Action> = sel_a.iter().map(|c| c.action).collect();
+        let actions_a2: Vec<Action> = sel_a2.iter().map(|c| c.action).collect();
+        assert_eq!(actions_a, actions_a2);
+
+        // Different seed keeps same top 6, differs in random extras.
+        let mut rng_b = SearchRng::from_seed(derive_seed(999, 0, 0, StreamKind::Policy));
+        let (_, sel_b) =
+            select_candidates_with_menu(&context, &pos, CandidateMenu::Full, 5, &mut rng_b);
+        let top_a: Vec<Action> = sel_a[..FULL_MENU_TOP_KEEP].iter().map(|c| c.action).collect();
+        let top_b: Vec<Action> = sel_b[..FULL_MENU_TOP_KEEP].iter().map(|c| c.action).collect();
+        assert_eq!(top_a, top_b);
+        let rand_a: Vec<Action> = sel_a[FULL_MENU_TOP_KEEP..].iter().map(|c| c.action).collect();
+        let rand_b: Vec<Action> = sel_b[FULL_MENU_TOP_KEEP..].iter().map(|c| c.action).collect();
+        assert_ne!(rand_a, rand_b);
+    }
+
+    #[test]
+    fn full_menu_keeps_all_actions_when_le_12() {
+        let (context, mut pos) =
+            initialize_base(4, NumberPlacement::OfficialSpiral, 123, 0).unwrap();
+        let mut actions = Vec::new();
+        let mut outcomes = Vec::new();
+        // Place one settlement so next phase is SetupRoad (<= 3 legal actions).
+        let a = warlord_depth1_action(&context, &pos, &mut actions, &mut outcomes).unwrap();
+        let actor = pos.actor;
+        apply_checked_with_context(&mut pos, &context, actor, a).unwrap();
+
+        let mut rng = SearchRng::from_seed(derive_seed(7, 0, 0, StreamKind::Policy));
+        let (num_pruned, selected) =
+            select_candidates_with_menu(&context, &pos, CandidateMenu::Full, 5, &mut rng);
+        assert!(num_pruned <= FULL_MENU_CAP && num_pruned >= 2);
+        assert_eq!(selected.len(), num_pruned);
+        assert!(selected.iter().all(|c| !c.is_random_extra));
+    }
+
+    #[test]
+    fn broken_warlord_value_zeroes_city_and_settlement_progress() {
+        let (context, mut pos) =
+            initialize_base(4, NumberPlacement::OfficialSpiral, 33, 0).unwrap();
+        let p0 = PlayerId::new(0).unwrap();
+        // Give p0 a settlement, buildable spot via road, and resources for city+settlement progress.
+        pos.buildings[10] = 1;
+        pos.players[0].hand = [1, 1, 1, 2, 3]; // wood, brick, sheep, wheat, ore
+        let hand_v = warlord_value(&context, &pos, p0);
+        let broken_v = broken_warlord_value(&context, &pos, p0);
+        // city_progress contributes 6e4 * 5/5 = 6e4; settlement_progress contributes 0 or 4e4 depending on buildable.
+        assert!(
+            hand_v - broken_v >= 6e4 - 1e-6,
+            "expected hand ({hand_v}) > broken ({broken_v}) by at least city_progress (6e4)"
+        );
+    }
+
+    #[test]
+    fn wilson_ci95_matches_known_values() {
+        let (lo, hi) = wilson_ci95(200, 400);
+        assert!((lo - 0.4512).abs() < 1e-3, "lo={lo}");
+        assert!((hi - 0.5488).abs() < 1e-3, "hi={hi}");
+        let (lo0, hi0) = wilson_ci95(0, 0);
+        assert_eq!((lo0, hi0), (0.0, 0.0));
     }
 }

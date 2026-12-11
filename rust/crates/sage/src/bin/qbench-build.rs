@@ -18,14 +18,16 @@ use catanatron_search::{
 };
 use sage::features::write_feature_names_json;
 use sage::qbench::{
-    compute_crn_report, evaluate_root_record, is_initial_placement, split_master_seed,
-    write_qbench_jsonl_gz, QBenchRootRecord, QBenchSplit,
+    compute_crn_report, evaluate_root_record_with_menu, is_initial_placement, split_master_seed,
+    write_qbench_jsonl_gz, CandidateMenu, QBenchRootRecord, QBenchSplit, FULL_MENU_CAP,
+    FULL_MENU_TOP_KEEP,
 };
 use sage::serde_types::{position_hash, ActionDto, OutcomeDto, ReplayStep, RootReplay};
 use serde_json::json;
 
 struct CliArgs {
     split: QBenchSplit,
+    menu: CandidateMenu,
     roots: usize,
     candidates: usize,
     rollouts: usize,
@@ -37,6 +39,7 @@ struct CliArgs {
 
 fn parse_args() -> Result<CliArgs, String> {
     let mut split: Option<QBenchSplit> = None;
+    let mut menu = CandidateMenu::Top;
     let mut roots: usize = 500;
     let mut candidates: usize = 5;
     let mut rollouts: usize = 32;
@@ -53,6 +56,7 @@ fn parse_args() -> Result<CliArgs, String> {
         };
         match arg.as_str() {
             "--split" => split = Some(QBenchSplit::parse(&next_val(&mut args, "--split")?)?),
+            "--menu" => menu = CandidateMenu::parse(&next_val(&mut args, "--menu")?)?,
             "--roots" => {
                 roots = next_val(&mut args, "--roots")?
                     .parse()
@@ -101,6 +105,7 @@ fn parse_args() -> Result<CliArgs, String> {
     }
     Ok(CliArgs {
         split,
+        menu,
         roots,
         candidates,
         rollouts,
@@ -220,12 +225,15 @@ fn run() -> Result<(), String> {
     let target_main = args.roots - target_initial;
 
     eprintln!(
-        "[qbench-build] split={} roots={} (initial={}, main={}) candidates={} rollouts={} threads={} cli_seed={} master_seed={:#018x}",
+        "[qbench-build] split={} menu={} roots={} (initial={}, main={}) candidates_arg={} (full_cap={}, full_top={}) rollouts={} threads={} cli_seed={} master_seed={:#018x}",
         args.split.as_str(),
+        args.menu.as_str(),
         args.roots,
         target_initial,
         target_main,
         args.candidates,
+        FULL_MENU_CAP,
+        FULL_MENU_TOP_KEEP,
         args.rollouts,
         args.threads,
         args.seed,
@@ -309,12 +317,13 @@ fn run() -> Result<(), String> {
                     break;
                 }
                 let sr = &sampled_roots[idx];
-                let rec = evaluate_root_record(
+                let rec = evaluate_root_record_with_menu(
                     args.split,
                     sr.root_id,
                     &sr.context,
                     &sr.position,
                     sr.replay.clone(),
+                    args.menu,
                     args.candidates,
                     args.rollouts,
                     sr.rollout_base_seed,
@@ -368,17 +377,24 @@ fn run() -> Result<(), String> {
         .sum();
     let initial_count = records.iter().filter(|r| r.is_initial_placement).count();
     let main_count = records.len() - initial_count;
+    let capped_roots = records
+        .iter()
+        .filter(|r| r.candidates.len() < r.num_pruned_actions)
+        .count();
     let crn = compute_crn_report(&records);
     let wall_secs = wall_started.elapsed().as_secs_f64();
 
     let summary = json!({
         "split": args.split.as_str(),
+        "menu": args.menu.as_str(),
         "out": args.out.display().to_string(),
         "feature_names_file": feature_names_path.display().to_string(),
         "roots": records.len(),
         "initial_roots": initial_count,
         "main_roots": main_count,
         "total_candidates": total_candidates,
+        "mean_candidates_per_root": total_candidates as f64 / records.len().max(1) as f64,
+        "capped_roots": capped_roots,
         "rollouts_per_candidate": args.rollouts,
         "total_rollouts": total_rollouts,
         "total_truncations": total_truncations,

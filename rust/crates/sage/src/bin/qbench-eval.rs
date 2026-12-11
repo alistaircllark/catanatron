@@ -1,18 +1,21 @@
-//! Evaluate candidate-ranking policies (`hand`, `warlord_search`, `random`, `mlp:<path>`) on QBench.
+//! Evaluate candidate-ranking policies (`hand`, `broken`, `warlord_search`, `random`, `mlp:<path>`) on QBench.
 
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use catanatron_core::{Action, GameContext, PlayerId, Position};
 use catanatron_search::{
-    warlord_after_states, warlord_q_value_with_leaf, warlord_search_candidates, warlord_value,
-    WarlordConfig, WarlordStats, WARLORD_DEFAULT_BEAM, WARLORD_DEFAULT_MAX_DEPTH,
+    warlord_after_states, warlord_search_candidates, warlord_search_candidates_with_leaf,
+    warlord_value, WarlordConfig, WARLORD_DEFAULT_BEAM, WARLORD_DEFAULT_MAX_DEPTH,
 };
 use sage::mlp::MlpModel;
 use sage::qbench::{
-    compute_crn_report, evaluate_argmax_scores, evaluate_uniform_random, paired_bootstrap_ci,
+    broken_warlord_value, compute_crn_report, evaluate_uniform_random, paired_bootstrap_ci,
     read_qbench_jsonl_gz, BootstrapCi, QBenchRootRecord,
 };
 use sage::serde_types::replay_root;
@@ -21,6 +24,7 @@ use serde_json::json;
 
 enum EvaluatorSpec {
     Hand,
+    Broken,
     WarlordSearch,
     Random,
     Mlp(PathBuf),
@@ -30,6 +34,8 @@ impl EvaluatorSpec {
     fn parse(s: &str) -> Result<Self, String> {
         if s == "hand" {
             Ok(Self::Hand)
+        } else if s == "broken" {
+            Ok(Self::Broken)
         } else if s == "warlord_search" {
             Ok(Self::WarlordSearch)
         } else if s == "random" {
@@ -41,7 +47,7 @@ impl EvaluatorSpec {
             Ok(Self::Mlp(PathBuf::from(rest)))
         } else {
             Err(format!(
-                "invalid --evaluator '{s}' (expected hand|warlord_search|random|mlp:<path.json>)"
+                "invalid --evaluator '{s}' (expected hand|broken|warlord_search|random|mlp:<path.json>)"
             ))
         }
     }
@@ -49,6 +55,7 @@ impl EvaluatorSpec {
     fn label(&self) -> String {
         match self {
             Self::Hand => "hand".to_string(),
+            Self::Broken => "broken".to_string(),
             Self::WarlordSearch => "warlord_search".to_string(),
             Self::Random => "random".to_string(),
             Self::Mlp(p) => format!("mlp:{}", p.display()),
@@ -59,6 +66,8 @@ impl EvaluatorSpec {
 struct CliArgs {
     data: PathBuf,
     evaluator: EvaluatorSpec,
+    search_depth: u8,
+    threads: usize,
     search_budget_ms: u64,
     bootstrap_resamples: usize,
     bench_leaf_ms: u64,
@@ -67,6 +76,8 @@ struct CliArgs {
 fn parse_args() -> Result<CliArgs, String> {
     let mut data: Option<PathBuf> = None;
     let mut evaluator: Option<EvaluatorSpec> = None;
+    let mut search_depth: u8 = 1;
+    let mut threads: usize = 1;
     let mut search_budget_ms: u64 = 5;
     let mut bootstrap_resamples: usize = 10_000;
     let mut bench_leaf_ms: u64 = 500;
@@ -81,6 +92,19 @@ fn parse_args() -> Result<CliArgs, String> {
             "--data" => data = Some(PathBuf::from(next_val(&mut args, "--data")?)),
             "--evaluator" => {
                 evaluator = Some(EvaluatorSpec::parse(&next_val(&mut args, "--evaluator")?)?)
+            }
+            "--search-depth" => {
+                search_depth = next_val(&mut args, "--search-depth")?
+                    .parse()
+                    .map_err(|_| "invalid --search-depth")?;
+                if !(1..=3).contains(&search_depth) {
+                    return Err("--search-depth must be 1, 2, or 3".to_string());
+                }
+            }
+            "--threads" => {
+                threads = next_val(&mut args, "--threads")?
+                    .parse()
+                    .map_err(|_| "invalid --threads")?;
             }
             "--search-budget-ms" => {
                 search_budget_ms = next_val(&mut args, "--search-budget-ms")?
@@ -104,6 +128,8 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(CliArgs {
         data: data.ok_or("--data <path> is required")?,
         evaluator: evaluator.ok_or("--evaluator is required")?,
+        search_depth,
+        threads: threads.max(1),
         search_budget_ms,
         bootstrap_resamples: bootstrap_resamples.max(100),
         bench_leaf_ms,
@@ -163,44 +189,113 @@ fn summarize_split(
     }
 }
 
-fn evaluate_depth1_with_leaf<F>(
+struct SearchEvalOutcome {
+    chosen: Vec<usize>,
+    regrets: Vec<f64>,
+    top1s: Vec<f64>,
+    total_nodes: u64,
+    total_leaf_evals: u64,
+    elapsed: Duration,
+}
+
+fn evaluate_at_depth_parallel<MakeLeaf, LeafFn>(
     roots: &[ReplayedRoot],
-    leaf: &mut F,
-) -> (Vec<f64>, Vec<f64>, u64, Duration)
+    depth: u8,
+    threads: usize,
+    make_leaf: MakeLeaf,
+) -> SearchEvalOutcome
 where
-    F: FnMut(&GameContext, &Position, PlayerId) -> f64,
+    MakeLeaf: Fn() -> LeafFn + Sync,
+    LeafFn: FnMut(&GameContext, &Position, PlayerId) -> f64,
 {
     let started = Instant::now();
-    let mut regrets = Vec::with_capacity(roots.len());
-    let mut top1s = Vec::with_capacity(roots.len());
-    let mut outcomes = Vec::with_capacity(16);
-    let mut scores = Vec::with_capacity(8);
-    let mut total_leaf_evals = 0_u64;
+    let n = roots.len();
+    let config = WarlordConfig {
+        budget: Duration::ZERO,
+        beam: WARLORD_DEFAULT_BEAM,
+        max_depth: depth,
+    };
 
-    for root in roots {
-        scores.clear();
-        let mut stats = WarlordStats::default();
-        for &action in &root.candidates {
-            let q = warlord_q_value_with_leaf(
-                &root.context,
-                &root.position,
-                action,
-                1,
-                root.root_player,
-                WARLORD_DEFAULT_BEAM,
-                &mut stats,
-                &mut outcomes,
-                leaf,
-            );
-            scores.push(q);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<(usize, f64, f64, u64, u64)>>> =
+        Mutex::new((0..n).map(|_| None).collect());
+
+    thread::scope(|s| {
+        for _ in 0..threads.max(1) {
+            s.spawn(|| {
+                let mut leaf = make_leaf();
+                let mut local_results = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let root = &roots[idx];
+                    let res = warlord_search_candidates_with_leaf(
+                        &root.context,
+                        &root.position,
+                        &root.candidates,
+                        config,
+                        false,
+                        &mut leaf,
+                    );
+                    let chosen_action = res.action.expect("non-empty candidates");
+                    let chosen_idx = root
+                        .candidates
+                        .iter()
+                        .position(|&a| a == chosen_action)
+                        .expect("chosen action must be in candidates");
+                    let best_q = root
+                        .q_means
+                        .iter()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let regret = (best_q - root.q_means[chosen_idx]).max(0.0);
+                    let top1 = if (best_q - root.q_means[chosen_idx]).abs() <= 1e-12 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    local_results.push((
+                        idx,
+                        chosen_idx,
+                        regret,
+                        top1,
+                        res.stats.nodes,
+                        res.stats.leaf_evals,
+                    ));
+                }
+                let mut guard = slots.lock().unwrap();
+                for (idx, chosen_idx, regret, top1, nodes, leaf_evals) in local_results {
+                    guard[idx] = Some((chosen_idx, regret, top1, nodes, leaf_evals));
+                }
+            });
         }
-        total_leaf_evals += stats.leaf_evals;
-        let (_chosen, regret, top1) = evaluate_argmax_scores(&scores, &root.q_means);
-        regrets.push(regret);
-        top1s.push(top1);
+    });
+
+    let finished = slots.into_inner().unwrap();
+    let mut chosen = Vec::with_capacity(n);
+    let mut regrets = Vec::with_capacity(n);
+    let mut top1s = Vec::with_capacity(n);
+    let mut total_nodes = 0_u64;
+    let mut total_leaf_evals = 0_u64;
+    for entry in finished {
+        let (c, r, t1, nodes, leaves) = entry.expect("all roots evaluated");
+        chosen.push(c);
+        regrets.push(r);
+        top1s.push(t1);
+        total_nodes += nodes;
+        total_leaf_evals += leaves;
     }
 
-    (regrets, top1s, total_leaf_evals, started.elapsed())
+    SearchEvalOutcome {
+        chosen,
+        regrets,
+        top1s,
+        total_nodes,
+        total_leaf_evals,
+        elapsed: started.elapsed(),
+    }
 }
 
 fn collect_after_state_leaves(roots: &[ReplayedRoot]) -> Vec<(GameContext, Position, PlayerId)> {
@@ -289,9 +384,10 @@ fn run() -> Result<(), String> {
     let replay_ms = replay_started.elapsed().as_secs_f64() * 1000.0;
     let crn = compute_crn_report(&records);
 
-    // Baseline: hand evaluator (depth-1 expectimax with warlord_value).
-    let (hand_regrets, hand_top1s, hand_evals, _hand_elapsed) =
-        evaluate_depth1_with_leaf(&roots, &mut |ctx, pos, p| warlord_value(ctx, pos, p));
+    // Baseline: `hand` at the same `--search-depth`.
+    let hand_out = evaluate_at_depth_parallel(&roots, args.search_depth, args.threads, || {
+        |ctx: &GameContext, pos: &Position, p: PlayerId| warlord_value(ctx, pos, p)
+    });
 
     // Requested evaluator.
     let mut extra_info = json!({});
@@ -302,10 +398,43 @@ fn run() -> Result<(), String> {
                 warlord_value(ctx, pos, p)
             });
             extra_info = json!({
-                "eval_leaf_count": hand_evals,
+                "search_depth": args.search_depth,
+                "total_nodes": hand_out.total_nodes,
+                "eval_leaf_count": hand_out.total_leaf_evals,
+                "eval_wall_seconds": hand_out.elapsed.as_secs_f64(),
+                "hand_leaf_evals_per_sec": hand_rate,
+                "disagreement_rate_vs_hand": 0.0,
+            });
+            (hand_out.regrets.clone(), hand_out.top1s.clone())
+        }
+        EvaluatorSpec::Broken => {
+            let out = evaluate_at_depth_parallel(&roots, args.search_depth, args.threads, || {
+                |ctx: &GameContext, pos: &Position, p: PlayerId| broken_warlord_value(ctx, pos, p)
+            });
+            let disagreements = out
+                .chosen
+                .iter()
+                .zip(hand_out.chosen.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            let leaves = collect_after_state_leaves(&roots);
+            let hand_rate = bench_leaf_rate(&leaves, args.bench_leaf_ms, |ctx, pos, p| {
+                warlord_value(ctx, pos, p)
+            });
+            let broken_rate = bench_leaf_rate(&leaves, args.bench_leaf_ms, |ctx, pos, p| {
+                broken_warlord_value(ctx, pos, p)
+            });
+            extra_info = json!({
+                "search_depth": args.search_depth,
+                "total_nodes": out.total_nodes,
+                "eval_leaf_count": out.total_leaf_evals,
+                "eval_wall_seconds": out.elapsed.as_secs_f64(),
+                "disagreements_vs_hand": disagreements,
+                "disagreement_rate_vs_hand": disagreements as f64 / roots.len() as f64,
+                "broken_leaf_evals_per_sec": broken_rate,
                 "hand_leaf_evals_per_sec": hand_rate,
             });
-            (hand_regrets.clone(), hand_top1s.clone())
+            (out.regrets, out.top1s)
         }
         EvaluatorSpec::Random => {
             let mut regrets = Vec::with_capacity(roots.len());
@@ -315,7 +444,10 @@ fn run() -> Result<(), String> {
                 regrets.push(r);
                 top1s.push(t1);
             }
-            extra_info = json!({ "mode": "exact_uniform_expectation" });
+            extra_info = json!({
+                "mode": "exact_uniform_expectation",
+                "baseline_search_depth": args.search_depth,
+            });
             (regrets, top1s)
         }
         EvaluatorSpec::WarlordSearch => {
@@ -363,6 +495,7 @@ fn run() -> Result<(), String> {
             let secs = started.elapsed().as_secs_f64();
             extra_info = json!({
                 "search_budget_ms": args.search_budget_ms,
+                "baseline_search_depth": args.search_depth,
                 "mean_completed_depth": sum_depth as f64 / roots.len() as f64,
                 "total_nodes": total_nodes,
                 "total_leaf_evals": total_leaves,
@@ -372,28 +505,42 @@ fn run() -> Result<(), String> {
             (regrets, top1s)
         }
         EvaluatorSpec::Mlp(path) => {
-            let model = MlpModel::from_path(path)?;
-            let mut scratch = model.make_scratch();
-            let (regrets, top1s, mlp_evals, _elapsed) =
-                evaluate_depth1_with_leaf(&roots, &mut |ctx, pos, p| {
+            let model = Arc::new(MlpModel::from_path(path)?);
+            let out = evaluate_at_depth_parallel(&roots, args.search_depth, args.threads, || {
+                let model = Arc::clone(&model);
+                let mut scratch = model.make_scratch();
+                move |ctx: &GameContext, pos: &Position, p: PlayerId| {
                     model.eval_position(ctx, pos, p, &mut scratch)
-                });
+                }
+            });
+            let disagreements = out
+                .chosen
+                .iter()
+                .zip(hand_out.chosen.iter())
+                .filter(|(a, b)| a != b)
+                .count();
             let leaves = collect_after_state_leaves(&roots);
             let hand_rate = bench_leaf_rate(&leaves, args.bench_leaf_ms, |ctx, pos, p| {
                 warlord_value(ctx, pos, p)
             });
+            let mut scratch = model.make_scratch();
             let mlp_rate = bench_leaf_rate(&leaves, args.bench_leaf_ms, |ctx, pos, p| {
                 model.eval_position(ctx, pos, p, &mut scratch)
             });
             extra_info = json!({
+                "search_depth": args.search_depth,
                 "feature_kind": format!("{:?}", model.feature_kind),
                 "feature_count": model.feature_names.len(),
-                "eval_leaf_count": mlp_evals,
+                "total_nodes": out.total_nodes,
+                "eval_leaf_count": out.total_leaf_evals,
+                "eval_wall_seconds": out.elapsed.as_secs_f64(),
+                "disagreements_vs_hand": disagreements,
+                "disagreement_rate_vs_hand": disagreements as f64 / roots.len() as f64,
                 "mlp_leaf_evals_per_sec": mlp_rate,
                 "hand_leaf_evals_per_sec": hand_rate,
                 "mlp_vs_hand_cost_ratio": hand_rate / mlp_rate.max(1e-9),
             });
-            (regrets, top1s)
+            (out.regrets, out.top1s)
         }
     };
 
@@ -415,8 +562,8 @@ fn run() -> Result<(), String> {
         &all_idx,
         &eval_regrets,
         &eval_top1s,
-        &hand_regrets,
-        &hand_top1s,
+        &hand_out.regrets,
+        &hand_out.top1s,
         args.bootstrap_resamples,
         1001,
     );
@@ -424,8 +571,8 @@ fn run() -> Result<(), String> {
         &init_idx,
         &eval_regrets,
         &eval_top1s,
-        &hand_regrets,
-        &hand_top1s,
+        &hand_out.regrets,
+        &hand_out.top1s,
         args.bootstrap_resamples,
         1002,
     );
@@ -433,8 +580,8 @@ fn run() -> Result<(), String> {
         &main_idx,
         &eval_regrets,
         &eval_top1s,
-        &hand_regrets,
-        &hand_top1s,
+        &hand_out.regrets,
+        &hand_out.top1s,
         args.bootstrap_resamples,
         1003,
     );
@@ -442,6 +589,8 @@ fn run() -> Result<(), String> {
     let report = json!({
         "data": args.data.display().to_string(),
         "evaluator": args.evaluator.label(),
+        "search_depth": args.search_depth,
+        "threads": args.threads,
         "roots_verified": roots.len(),
         "replay_verify_ms": replay_ms,
         "crn": crn,

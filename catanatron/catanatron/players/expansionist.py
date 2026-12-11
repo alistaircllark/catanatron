@@ -1,4 +1,3 @@
-import random
 from catanatron.models.player import Player
 from catanatron.models.actions import ActionType
 from catanatron.models.enums import SETTLEMENT, CITY, RESOURCES
@@ -44,9 +43,9 @@ class EconomicExpansionistPlayer(Player):
             if dev_cards:
                 return dev_cards[0]
             
-            return random.choice(others)
+            return game.state.random.choice(others)
 
-        return random.choice(playable_actions)
+        return game.state.random.choice(playable_actions)
 
     def _get_node_production(self, game, node_id):
         """Calculates total 'dots' (probability) at a given node."""
@@ -84,7 +83,7 @@ class EconomicExpansionistPlayer(Player):
         or leads to a node with high production potential."""
         # For simplicity, we look at the two endpoints of the road (edge)
         # and pick the one that has better production potential for a future settlement.
-        best_action = random.choice(actions)
+        best_action = game.state.random.choice(actions)
         max_potential = -1
         
         for action in actions:

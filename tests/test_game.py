@@ -7,7 +7,7 @@ from catanatron.state_functions import (
     player_clean_turn,
     player_has_rolled,
 )
-from catanatron.game import Game, is_valid_trade
+from catanatron.game import TURNS_LIMIT, Game, is_valid_trade
 from catanatron.apply_action import apply_action
 from catanatron.state_functions import (
     player_key,
@@ -122,7 +122,9 @@ def test_seven_cards_dont_trigger_discarding(fake_roll_dice):
     assert player_num_resource_cards(game.state, players[1].color) == 7
     game.play_tick()  # should be player 0 rolling.
 
-    assert not any(a.action_type == ActionType.DISCARD for a in game.playable_actions)
+    assert not any(
+        a.action_type == ActionType.DISCARD_RESOURCE for a in game.playable_actions
+    )
 
 
 @patch("catanatron.apply_action.roll_dice")
@@ -135,14 +137,22 @@ def test_rolling_a_seven_triggers_default_discard_limit(fake_roll_dice):
 
     until_nine = 9 - player_num_resource_cards(game.state, players[1].color)
     player_deck_replenish(game.state, players[1].color, WHEAT, until_nine)
-    assert player_num_resource_cards(game.state, players[1].color) == 9
+    original_hand_size = player_num_resource_cards(game.state, players[1].color)
+    assert original_hand_size == 9
     game.play_tick()  # should be player 0 rolling.
 
-    assert len(game.playable_actions) == 1
-    assert game.playable_actions == [Action(players[1].color, ActionType.DISCARD, None)]
+    assert game.state.current_color() == players[1].color
+    assert all(
+        a.action_type == ActionType.DISCARD_RESOURCE for a in game.playable_actions
+    )
 
-    game.play_tick()
+    for _ in range(original_hand_size // 2):
+        assert game.state.current_color() == players[1].color
+        assert game.state.current_prompt == ActionPrompt.DISCARD
+        game.play_tick()
+
     assert player_num_resource_cards(game.state, players[1].color) == 5
+    assert game.state.current_prompt == ActionPrompt.MOVE_ROBBER
 
 
 @patch("catanatron.apply_action.roll_dice")
@@ -177,34 +187,22 @@ def test_all_players_discard_as_needed(fake_roll_dice):
 
     # the following assumes, no matter who rolled 7, asking players
     #   to discard, happens in original seating-order.
-    assert len(game.playable_actions) == 1
-    assert game.playable_actions == [
-        Action(ordered_players[0].color, ActionType.DISCARD, None)
-    ]
+    for ordered_player in ordered_players:
+        assert game.state.current_color() == ordered_player.color
+        discard_steps = 0
+        while game.state.current_prompt == ActionPrompt.DISCARD and (
+            game.state.current_color() == ordered_player.color
+        ):
+            assert all(
+                a.action_type == ActionType.DISCARD_RESOURCE
+                for a in game.playable_actions
+            )
+            game.play_tick()
+            discard_steps += 1
 
-    game.play_tick()  # p0 discards, places p1 in line to discard
-    assert player_num_resource_cards(game.state, ordered_players[0].color) == 5
-    assert len(game.playable_actions) == 1
-    assert game.playable_actions == [
-        Action(ordered_players[1].color, ActionType.DISCARD, None)
-    ]
+        assert discard_steps == 4
+        assert player_num_resource_cards(game.state, ordered_player.color) == 5
 
-    game.play_tick()
-    assert player_num_resource_cards(game.state, ordered_players[1].color) == 5
-    assert len(game.playable_actions) == 1
-    assert game.playable_actions == [
-        Action(ordered_players[2].color, ActionType.DISCARD, None)
-    ]
-
-    game.play_tick()
-    assert player_num_resource_cards(game.state, ordered_players[2].color) == 5
-    assert len(game.playable_actions) == 1
-    assert game.playable_actions == [
-        Action(ordered_players[3].color, ActionType.DISCARD, None)
-    ]
-
-    game.play_tick()  # p3 discards, game goes back to p1 moving robber
-    assert player_num_resource_cards(game.state, ordered_players[3].color) == 5
     assert game.state.is_moving_knight
     assert all(a.color == ordered_players[1].color for a in game.playable_actions)
     assert all(a.action_type == ActionType.MOVE_ROBBER for a in game.playable_actions)
@@ -223,7 +221,9 @@ def test_discard_is_configurable(fake_roll_dice):
     assert player_num_resource_cards(game.state, players[1].color) == 9
     game.play_tick()  # should be p0 rolling.
 
-    assert game.playable_actions != [Action(players[1].color, ActionType.DISCARD, None)]
+    assert not any(
+        a.action_type == ActionType.DISCARD_RESOURCE for a in game.playable_actions
+    )
 
 
 @patch("catanatron.apply_action.roll_dice")
@@ -235,9 +235,7 @@ def test_friendly_robber_filters_tiles_in_game_playable_actions(fake_roll_dice):
     regular_game = Game(players, seed=1, friendly_robber=False)
     build_initial_placements(regular_game)
     regular_game.execute(Action(Color.RED, ActionType.ROLL, None))
-    regular_coordinates = {
-        action.value[0] for action in regular_game.playable_actions
-    }
+    regular_coordinates = {action.value[0] for action in regular_game.playable_actions}
 
     friendly_game = Game(players, seed=1, friendly_robber=True)
     build_initial_placements(friendly_game)
@@ -630,3 +628,55 @@ def test_trading_sequence(fake_roll_dice):
     expected[index_of_a_resource_owned] -= 1
     expected[missing_resource_index] += 1
     assert get_player_freqdeck(game.state, p0.color) == expected
+
+
+def test_cannot_extend_road_past_enemy_settlement_at_endpoint():
+    # Blue has a road whose far endpoint is node 10.
+    # Red then builds a settlement at node 10 (normal phase).
+    # Blue should no longer be able to build roads from node 10.
+    players = [SimplePlayer(Color.RED), SimplePlayer(Color.BLUE)]
+    game = Game(players)
+    board = game.state.board
+
+    board.build_settlement(Color.BLUE, 12, initial_build_phase=True)
+    board.build_road(Color.BLUE, (12, 11))
+    board.build_road(Color.BLUE, (11, 10))
+
+    # Red reaches node 10 via their own road network and settles there.
+    board.build_settlement(Color.RED, 8, initial_build_phase=True)
+    board.build_road(Color.RED, (8, 9))
+    board.build_road(Color.RED, (9, 10))
+    board.build_settlement(Color.RED, 10, initial_build_phase=False)
+
+    blue_edges = board.buildable_edges(Color.BLUE)
+    assert all(10 not in edge for edge in blue_edges), (
+        f"Blue should not be able to build a road from enemy-settled node 10, "
+        f"but found: {[e for e in blue_edges if 10 in e]}"
+    )
+
+
+def test_seeded_games_are_isolated_from_each_other():
+    # Play two games interleaved and check both match their solo runs.
+    def make_players():
+        return [RandomPlayer(Color.RED), RandomPlayer(Color.BLUE)]
+
+    def play_solo(seed):
+        game = Game(make_players(), seed=seed)
+        game.play()
+        return [str(a) for a in game.state.action_records]
+
+    solo_a, solo_b = play_solo(7), play_solo(11)
+
+    def ongoing(game):
+        return game.winning_color() is None and game.state.num_turns < TURNS_LIMIT
+
+    game_a = Game(make_players(), seed=7)
+    game_b = Game(make_players(), seed=11)
+    while ongoing(game_a) or ongoing(game_b):
+        if ongoing(game_a):
+            game_a.play_tick()
+        if ongoing(game_b):
+            game_b.play_tick()
+
+    assert [str(a) for a in game_a.state.action_records] == solo_a
+    assert [str(a) for a in game_b.state.action_records] == solo_b

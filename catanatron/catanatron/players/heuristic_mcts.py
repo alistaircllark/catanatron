@@ -1,7 +1,7 @@
+from dataclasses import dataclass
 import math
 import time
 from collections import defaultdict
-import random
 
 from catanatron.game import Game
 from catanatron.models.player import Player
@@ -20,15 +20,15 @@ def heuristic_decide_fn(player, game, playable_actions):
     Uses an epsilon-greedy approach with WeightedRandom player logic to ensure
     sufficient exploration while heavily biasing toward sensible plays.
     """
-    if random.random() < 0.2:
-        return random.choice(playable_actions)
+    if game.state.random.random() < 0.2:
+        return game.state.random.choice(playable_actions)
         
     bloated_actions = []
     for action in playable_actions:
         weight = WEIGHTS_BY_ACTION_TYPE.get(action.action_type, 1)
         bloated_actions.extend([action] * weight)
 
-    return random.choice(bloated_actions)
+    return game.state.random.choice(bloated_actions)
 
 
 def run_heuristic_playout(action_applied_game_copy):
@@ -38,10 +38,26 @@ def run_heuristic_playout(action_applied_game_copy):
 
 
 class HeuristicMCTSPlayer(Player):
+    @dataclass(frozen=True)
+    class Params:
+        num_simulations: int = SIMULATIONS
+        prunning: bool = False
+
     def __init__(self, color, num_simulations=SIMULATIONS, prunning=False):
-        super().__init__(color)
-        self.num_simulations = int(num_simulations)
-        self.prunning = bool(prunning)
+        if isinstance(num_simulations, self.Params):
+            params = num_simulations
+        else:
+            params = self.Params(
+                num_simulations=int(num_simulations),
+                prunning=(
+                    prunning.lower() != "false"
+                    if isinstance(prunning, str)
+                    else bool(prunning)
+                ),
+            )
+        super().__init__(color, params)
+        self.num_simulations = self.params.num_simulations
+        self.prunning = self.params.prunning
 
     def decide(self, game: Game, playable_actions):
         actions = list_prunned_actions(game) if self.prunning else playable_actions
@@ -121,7 +137,9 @@ class HeuristicStateNode:
         children = self.children[action]
         children_states = list(map(lambda c: c[0], children))
         children_probas = list(map(lambda c: c[1], children))
-        return random.choices(children_states, weights=children_probas, k=1)[0]
+        return self.game.state.random.choices(
+            children_states, weights=children_probas, k=1
+        )[0]
 
     def choose_best_action(self):
         # Final Action Selection: Pure Exploitation (highest expected win rate)

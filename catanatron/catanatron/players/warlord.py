@@ -25,6 +25,7 @@ Design notes (why it differs from the Smart/Elite/Overlord family):
   buys them when it can't build; hidden VP cards are not counted at full VP
   weight, because doing so made the expectimax buy dev cards over everything.
 """
+from dataclasses import dataclass
 import json
 import os
 import time
@@ -233,11 +234,25 @@ class WarlordPlayer(Player):
     CLI params: TIME_BUDGET_SECS (default 1.5), BEAM (default 6), MAX_DEPTH (default 6).
     """
 
+    @dataclass(frozen=True)
+    class Params:
+        time_budget_secs: float = 1.5
+        beam: int = 6
+        max_depth: int = 6
+
     def __init__(self, color, time_budget_secs=1.5, beam=6, max_depth=6, is_bot=True):
-        super().__init__(color, is_bot)
-        self.time_budget_secs = float(time_budget_secs)
-        self.beam = int(beam)
-        self.max_depth = int(max_depth)
+        if isinstance(time_budget_secs, self.Params):
+            params = time_budget_secs
+        else:
+            params = self.Params(
+                time_budget_secs=float(time_budget_secs),
+                beam=int(beam),
+                max_depth=int(max_depth),
+            )
+        super().__init__(color, params)
+        self.time_budget_secs = self.params.time_budget_secs
+        self.beam = self.params.beam
+        self.max_depth = self.params.max_depth
         self.value_fn = warlord_value_fn()
         self.deadline = 0.0
 

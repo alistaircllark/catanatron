@@ -1,5 +1,5 @@
+from dataclasses import dataclass
 import time
-import random
 from typing import List, Dict, Tuple, Optional
 from catanatron.game import Game
 from catanatron.models.enums import ActionType, Action
@@ -31,8 +31,21 @@ class OverlordPlayer(SmartIterativePlayer):
     3. Dynamically adjusted time budget
     4. Enhanced Quiescence Search for buildings
     """
+    @dataclass(frozen=True)
+    class Params:
+        time_budget_secs: float = 1.9
+        use_pruning: bool = True
+
     def __init__(self, color, time_budget_secs=1.9, use_pruning=True):
-        super().__init__(color, time_budget_secs, use_pruning)
+        if isinstance(time_budget_secs, self.Params):
+            params = time_budget_secs
+        else:
+            params = self.Params(
+                time_budget_secs=float(time_budget_secs),
+                use_pruning=str(use_pruning).lower() != "false",
+            )
+        super().__init__(color, params.time_budget_secs, params.use_pruning)
+        self.params = params
         self.transposition_table: Dict[bytes, float] = {}
         self.value_fn = get_value_fn("contender_fn", None)
         self.nodes_visited = 0

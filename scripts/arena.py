@@ -22,7 +22,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "catanatron"))
 
 from catanatron.game import Game  # noqa: E402
-from catanatron.models.player import Color, RandomPlayer  # noqa: E402
+from catanatron.models.player import Color, Player, RandomPlayer  # noqa: E402
+from catanatron.params import build_params  # noqa: E402
+from catanatron.registry import parse_spec  # noqa: E402
 from catanatron.state_functions import get_actual_victory_points  # noqa: E402
 
 COLORS = [Color.RED, Color.BLUE, Color.WHITE, Color.ORANGE]
@@ -103,8 +105,10 @@ def _factories():
 
 
 def build_player(spec, color):
-    name, *args = spec.split(":")
-    cls = _factories()[name.upper()]
+    name, args, named = parse_spec(spec)
+    cls = _factories()[name]
+    if named or cls.__init__ is Player.__init__:
+        return cls(color, build_params(cls, args, named))
     return cls(color, *args)
 
 

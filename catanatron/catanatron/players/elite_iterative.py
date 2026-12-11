@@ -37,6 +37,12 @@ class EliteIterativePlayer(SmartIterativePlayer):
     First param is TIME_BUDGET_SECS (default 1.9).
     """
 
+    @dataclass(frozen=True)
+    class Params:
+        time_budget_secs: float = 1.9
+        use_pruning: bool = True
+        root_order_threshold: int = 2
+
     def __init__(
         self,
         color,
@@ -44,8 +50,17 @@ class EliteIterativePlayer(SmartIterativePlayer):
         use_pruning=True,
         root_order_threshold=2,
     ):
-        super().__init__(color, time_budget_secs, use_pruning)
-        self.root_order_threshold = int(root_order_threshold)
+        if isinstance(time_budget_secs, self.Params):
+            params = time_budget_secs
+        else:
+            params = self.Params(
+                time_budget_secs=float(time_budget_secs),
+                use_pruning=str(use_pruning).lower() != "false",
+                root_order_threshold=int(root_order_threshold),
+            )
+        super().__init__(color, params.time_budget_secs, params.use_pruning)
+        self.params = params
+        self.root_order_threshold = self.params.root_order_threshold
 
     def __repr__(self) -> str:
         return (

@@ -179,3 +179,124 @@ cargo build --release --manifest-path rust/Cargo.toml -p sage
 ./rust/target/release/qbench-eval --data data/qbench_test.jsonl.gz --evaluator random
 ./rust/target/release/qbench-eval --data data/qbench_test.jsonl.gz --evaluator mlp:models/v1_from_rust.json --bench-leaf-ms 1000
 ```
+
+---
+
+## Stage 1b / G0 v2: Full-Menu Multi-Ply QBench v2 & G0b Tournaments (10 Dec 2026)
+
+**Verdict: GATE G0 v2 FAILED.** In G0b ground-truth Rust tournaments (4p 2v2, fixed depth 2, no deadline, 400 games each), both `v1` (`24.0%`, 95% Wilson CI `[20.1%, 28.4%]`) and the deliberately broken control `broken` (`28.0%`, 95% Wilson CI `[23.8%, 32.6%]`) lose decisively to `hand` (`76.0%` and `72.0%`). On QBench v2 (1,500 roots, `--menu full`, `M = 128`), neither leaf has a statistically significant regret penalty vs `hand` at depth 2 (`v1`: `+0.00048`, 95% CI `[-0.00204, +0.00311]`; `broken`: `+0.00055`, 95% CI `[-0.00087, +0.00199]`) or at depth 3 (`v1`: `-0.00038`, 95% CI `[-0.00333, +0.00253]`; `broken`: `+0.00107`, 95% CI `[-0.00046, +0.00263]`). Per Revision 2 of `docs/sage_plan.md`, QBench is not predictive of play strength; stop using QBench as a gate and use small Rust fixed-depth tournaments directly (~5 s per 400 games on 8 threads).
+
+### 1. Setup & Code Changes
+
+- **Branch**: `sage-qbench-v2` (branched from `custom-bots` at `29e221f`).
+- **Additive additions to `rust/crates/search`** (no Python bots or engine rules modified):
+  - `warlord_search_with_leaf` and `warlord_search_candidates_with_leaf` in `rust/crates/search/src/warlord.rs` (re-exported in `lib.rs`): deterministic fixed-depth Warlord expectimax (`use_deadline = false`) with a caller-supplied leaf, using the exact same `warlord_prune` and `beam = 6` inner-node semantics as `warlord_search`.
+- **Updates to `rust/crates/sage`**:
+  - `qbench-build --menu full`: selects the full `warlord_prune` menu capped at 12 candidates (when `pruned.len() > 12`, keeps `hand`'s top 6 by depth-1 expectimax plus 6 uniformly random others sampled without replacement, seeded per root). Keeps 3-stream CRN depth-1 Warlord rollouts.
+  - `qbench-eval --search-depth 1|2|3` and `--evaluator broken`: evaluates `hand`, `mlp:<path>`, or `broken` (`WARLORD_WEIGHTS` with `city_progress = 0.0` and `settlement_progress = 0.0`) via fixed-depth Warlord expectimax restricted to the root candidates, comparing paired-bootstrap regret and top-1 agreement against `hand` **at the same search depth**. Added `--threads` parallel root evaluation (deterministic output ordering).
+  - New binary `sage-tournament`: 4-player seat-rotated BASE tournament where all 4 seats run fixed-depth Warlord expectimax with configurable leaves (`hand`, `broken`, `mlp:<path>`) and no deadline (`beam = 6`). Uses minimal rotational period (`period = 2` for symmetric 2v2 `[A, B, A, B]` → 200 distinct boards × 2 rotations = 400 distinct games with exact `[200, 200, 200, 200]` seat balance, preventing deterministic duplicate games).
+- **Model**: reused existing `models/v1_from_rust.json` (no new models trained).
+
+### 2. QBench v2 Dataset Build & CRN Verification (`data/qbench_v2_test.jsonl.gz`)
+
+- **Pilot timing** (50 roots, `--menu full`, `M = 32`, 8 threads): 12.0 s wall (`8.64` candidates/root, `19/50` capped, `0.829 ms` wall/rollout) → projected ~18–23 min for 1,500 roots × `M = 128`, so full 1,500 roots ran with no reduction.
+- **Full build** (`--split test --menu full --roots 1500 --rollouts 128 --threads 8 --seed 2026 --out data/qbench_v2_test.jsonl.gz`):
+  - **Roots**: 1,500 independent roots (225 initial placement = 15.0%, 1,275 main game = 85.0%).
+  - **Candidates**: 12,160 total (`8.1067`/root; 455 roots = 30.3% capped at 12, 1,045 roots = 69.7% kept the entire `warlord_prune` menu).
+  - **Rollouts**: 1,556,480 CRN depth-1 Warlord rollouts, **0 truncations**.
+  - **Wall time**: **15m 25s** (`925.1 s`: `10.0 s` root sampling + `911.9 s` rollouts; `0.586 ms` wall/rollout, ~`4.69` cpu-ms/rollout).
+  - **CRN verification** across 53,016 candidate pairs: mean paired SE `0.02880` vs unpaired `0.03809`, RMS paired SE `0.03351` vs unpaired `0.04298`, **variance ratio `0.6081`** (39.2% variance reduction, 1.64× effective rollouts), SE ratio `0.7798`, mean within-pair correlation `+0.3780`.
+
+### 3. G0b Ground-Truth Tournaments (4p 2v2, Fixed Depth 2, No Deadline, 400 Games Each)
+
+Each match ran 400 games (`200` distinct boards × `2` rotations `[X, hand, X, hand]` and `[hand, X, hand, X]`, `seed = 91`, `beam = 6`, `0` truncations, exact `[200, 200, 200, 200]` seat balance per team):
+
+| Matchup | Leaf X Wins | Leaf X Win Share (95% Wilson CI) | `hand` Win Share (95% Wilson CI) | X Wins by Seat `[0,1,2,3]` | Mean Turns | Wall Time (8t) |
+|---|---:|---:|---:|---|---:|---:|
+| `v1` vs `hand` | 96 / 400 | **24.0%** `[20.1%, 28.4%]` | 76.0% `[71.6%, 79.9%]` | `[27, 25, 21, 23]` | 82.67 | 4.82 s |
+| `broken` vs `hand` | 112 / 400 | **28.0%** `[23.8%, 32.6%]` | 72.0% `[67.4%, 76.2%]` | `[31, 29, 28, 24]` | 87.39 | 5.27 s |
+
+*(Symmetry check: reversing the field to `hand,broken,hand,broken` reproduced `broken` = 112/400 (`28.0%`, seats `[31, 29, 28, 24]`) identically. Both `v1` and `broken` are strongly and significantly worse than `hand` in actual fixed-depth-2 play, confirming G0's premise for both leaves.)*
+
+### 4. QBench v2 Evaluation Metrics (1,500 Roots, 10,000 Paired Bootstrap Resamples)
+
+#### Depth 2 (Primary Gate, Baseline = Depth-2 `hand`)
+
+| Evaluator | Mean Regret | Δ Regret vs `hand` (95% CI) | Excludes 0? | Top-1 Agreement | Δ Top-1 vs `hand` (95% CI) | Disagrees w/ `hand` |
+|---|---:|---:|:---:|---:|---:|---:|
+| `hand` (d=2) | **0.05177** | 0.00000 (baseline) | — | **35.07%** | 0.00 pp (baseline) | 0.0% |
+| `v1` (`mlp:models/v1_from_rust.json`, d=2) | **0.05226** | **+0.00048** `[-0.00204, +0.00311]` | **No** | **36.20%** | +1.13 pp `[-0.87, +3.20]` | 46.3% (695) |
+| `broken` (d=2) | **0.05232** | **+0.00055** `[-0.00087, +0.00199]` | **No** | **35.13%** | +0.07 pp `[-1.40, +1.53]` | 26.5% (398) |
+| `random` (exact uniform) | **0.06931** | **+0.01754** `[+0.01424, +0.02083]` | Yes (worse) | **27.60%** | -7.46 pp `[-9.46, -5.43]` | — |
+
+- Depth-2 split breakdown (`Δ regret vs hand`):
+  - **Initial placement (N = 225)**: `hand` `0.08830`; `v1` `+0.00826 [-0.00038, +0.01809]`; `broken` `-0.00042 [-0.00365, +0.00240]`; `random` `+0.05024 [+0.03570, +0.06544]`.
+  - **Main game (N = 1,275)**: `hand` `0.04532`; `v1` `-0.00089 [-0.00341, +0.00169]`; `broken` `+0.00072 [-0.00090, +0.00230]`; `random` `+0.01177 [+0.00912, +0.01451]`.
+
+#### Depth 3 (Baseline = Depth-3 `hand`)
+
+| Evaluator | Mean Regret | Δ Regret vs `hand` (95% CI) | Excludes 0? | Top-1 Agreement | Δ Top-1 vs `hand` (95% CI) | Disagrees w/ `hand` |
+|---|---:|---:|:---:|---:|---:|---:|
+| `hand` (d=3) | **0.04863** | 0.00000 (baseline) | — | **36.40%** | 0.00 pp (baseline) | 0.0% |
+| `v1` (`mlp:models/v1_from_rust.json`, d=3) | **0.04825** | **-0.00038** `[-0.00333, +0.00253]` | **No** | **38.20%** | +1.80 pp `[-0.27, +3.93]` | 47.3% (710) |
+| `broken` (d=3) | **0.04970** | **+0.00107** `[-0.00046, +0.00263]` | **No** | **36.27%** | -0.13 pp `[-1.60, +1.33]` | 26.4% (396) |
+| `random` (exact uniform) | **0.06931** | **+0.02068** `[+0.01725, +0.02419]` | Yes (worse) | **27.60%** | -8.80 pp `[-10.86, -6.69]` | — |
+
+- Depth-3 split breakdown (`Δ regret vs hand`):
+  - **Initial placement (N = 225)**: `hand` `0.08351`; `v1` `+0.00726 [-0.00378, +0.01854]`; `broken` `+0.00035 [-0.00299, +0.00340]`; `random` `+0.05503 [+0.04071, +0.07009]`.
+  - **Main game (N = 1,275)**: `hand` `0.04248`; `v1` `-0.00173 [-0.00447, +0.00110]`; `broken` `+0.00119 [-0.00048, +0.00291]`; `random` `+0.01462 [+0.01180, +0.01756]`.
+
+#### Depth 1 Reference (Baseline = Depth-1 `hand`)
+
+| Evaluator | Mean Regret | Δ Regret vs `hand` (95% CI) | Excludes 0? | Top-1 Agreement | Disagrees w/ `hand` |
+|---|---:|---:|:---:|---:|---:|
+| `hand` (d=1) | 0.05645 | 0.00000 | — | 32.87% | 0.0% |
+| `v1` (d=1) | 0.05644 | -0.00001 `[-0.00317, +0.00312]` | No | 33.40% | 53.1% (797) |
+| `broken` (d=1) | 0.05659 | +0.00014 `[-0.00160, +0.00187]` | No | 32.87% | 30.5% (457) |
+| `random` | 0.06931 | +0.01286 `[+0.00976, +0.01597]` | Yes (worse) | 27.60% | — |
+
+*(Note: `hand` itself improves monotonically with depth on QBench v2 — regret `0.05645` at d=1 → `0.05177` at d=2 → `0.04863` at d=3 — confirming the search machinery works as intended.)*
+
+### 5. Verbatim G0 v2 Gate Check & Diagnosis
+
+Pre-registered rule (`docs/sage_plan.md`, Revision 2):
+> **G0 v2 passes** iff, for every leaf X in {v1, broken-control}, the sign of QBench-v2 regret(X) - regret(hand) at depth 2 matches the sign of its tournament result vs hand, and both are significant. Otherwise QBench is not predictive and we stop and use small tournaments directly (now cheap in Rust).
+
+| Leaf X | Tournament Win Share (d=2, 400g) | Tournament Significant? | QBench-v2 d=2 Δ Regret (95% CI) | QBench-v2 Significant? | Gate Condition |
+|---|---:|:---:|---:|:---:|:---:|
+| `v1` (`v1_from_rust.json`) | 24.0% `[20.1%, 28.4%]` (worse) | Yes | `+0.00048 [-0.00204, +0.00311]` | **No** | **FAIL** |
+| `broken` (`city/settle_prog=0`) | 28.0% `[23.8%, 32.6%]` (worse) | Yes | `+0.00055 [-0.00087, +0.00199]` | **No** | **FAIL** |
+
+**Why QBench v2 still fails to predict actual play:**
+1. **Single-action dilution vs. full-game compounding**: QBench measures the win-probability impact of a *single* root action followed immediately by depth-1 `hand` rollouts on the very next action (often within the same turn) and across all remaining ~75 turns. A systematic leaf flaw (such as `broken` failing to save for cities/settlements, or `v1` chasing spurious trade/build evaluations) loses only ~0.0005–0.002 win probability on one isolated action — well below the Monte Carlo noise floor (`±0.0015–0.003`) even after 1.56M rollouts — yet compounds across ~75 decisions per game into a 24–28% vs 72–76% blowout.
+2. **Rollout policy mismatch**: Continuing rollouts with depth-1 `hand` repairs the position immediately after a single blunder and rewards moves aligned with depth-1 `hand`'s own horizon quirks (notice `v1` actually scores slightly *lower* regret than `hand` on main-game roots at depth 2 and depth 3 despite losing 24–76 in play).
+3. **Cost-effectiveness**: A 400-game fixed-depth-2 Rust tournament takes **~5 seconds** on 8 threads (~180× faster than the 15.5-minute QBench v2 dataset build) and separates both bad leaves from `hand` at >8σ. Per Revision 2, we retire QBench as a gate and use small Rust fixed-depth tournaments directly for evaluating Sage candidates.
+
+### 6. Tests & Reproduction Commands
+
+All workspace tests pass in release mode (`cargo test --workspace --release --manifest-path rust/Cargo.toml`), including 5 new tests:
+- `catanatron_search::warlord::tests::warlord_search_with_leaf_matches_warlord_search_at_fixed_depth`
+- `sage::qbench::tests::full_menu_keeps_top6_plus_6_distinct_random_when_gt_12`
+- `sage::qbench::tests::full_menu_keeps_all_actions_when_le_12`
+- `sage::qbench::tests::broken_warlord_value_zeroes_city_and_settlement_progress`
+- `sage::qbench::tests::wilson_ci95_matches_known_values`
+
+```bash
+source $HOME/.cargo/env
+cargo test --workspace --release --manifest-path rust/Cargo.toml
+cargo build --release --manifest-path rust/Cargo.toml -p sage
+
+# Task 1: QBench v2 full-menu dataset (1,500 roots, M=128)
+./rust/target/release/qbench-build --split test --menu full --roots 1500 --rollouts 128 --threads 8 --seed 2026 --out data/qbench_v2_test.jsonl.gz
+
+# Task 2: QBench v2 multi-ply evaluations (depths 2 and 3)
+for d in 2 3 1; do
+  for ev in hand mlp:models/v1_from_rust.json broken random; do
+    ./rust/target/release/qbench-eval --data data/qbench_v2_test.jsonl.gz --evaluator "$ev" --search-depth "$d" --threads 8 --bench-leaf-ms 0
+  done
+done
+
+# Task 3: G0b ground-truth tournaments (4p 2v2, depth 2, no deadline, 400 games each)
+./rust/target/release/sage-tournament --field mlp:models/v1_from_rust.json,hand,mlp:models/v1_from_rust.json,hand --games 400 --depth 2 --threads 8 --seed 91
+./rust/target/release/sage-tournament --field broken,hand,broken,hand --games 400 --depth 2 --threads 8 --seed 91
+```

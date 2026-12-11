@@ -542,13 +542,55 @@ pub fn warlord_search_candidates(
     candidates: &[Action],
     config: WarlordConfig,
 ) -> WarlordResult {
+    let mut leaf = |ctx: &GameContext, pos: &Position, player: PlayerId| {
+        warlord_value(ctx, pos, player)
+    };
+    warlord_search_candidates_with_leaf(context, root, candidates, config, true, &mut leaf)
+}
+
+/// Runs Warlord's own-turn expectimax search using a caller-supplied leaf value function.
+///
+/// When `use_deadline` is `false`, `config.budget` is ignored and search deterministically
+/// completes through `config.max_depth`.
+pub fn warlord_search_with_leaf<F>(
+    context: &GameContext,
+    root: &Position,
+    config: WarlordConfig,
+    use_deadline: bool,
+    leaf: &mut F,
+) -> WarlordResult
+where
+    F: FnMut(&GameContext, &Position, PlayerId) -> f64,
+{
+    let mut root_actions = Vec::with_capacity(64);
+    warlord_prune(context, root, &mut root_actions);
+    warlord_search_candidates_with_leaf(context, root, &root_actions, config, use_deadline, leaf)
+}
+
+/// Runs Warlord's own-turn expectimax search restricted to `candidates` at the root
+/// (inner nodes still expand `warlord_prune` and apply `config.beam`), using a
+/// caller-supplied leaf value function.
+///
+/// When `use_deadline` is `false`, `config.budget` is ignored and search deterministically
+/// completes through `config.max_depth`.
+pub fn warlord_search_candidates_with_leaf<F>(
+    context: &GameContext,
+    root: &Position,
+    candidates: &[Action],
+    config: WarlordConfig,
+    use_deadline: bool,
+    leaf: &mut F,
+) -> WarlordResult
+where
+    F: FnMut(&GameContext, &Position, PlayerId) -> f64,
+{
     let started = Instant::now();
     let root_player = root.actor;
 
     if candidates.is_empty() {
         return WarlordResult {
             action: None,
-            value: warlord_value(context, root, root_player),
+            value: leaf(context, root, root_player),
             stats: WarlordStats {
                 elapsed: started.elapsed(),
                 ..WarlordStats::default()
@@ -558,7 +600,7 @@ pub fn warlord_search_candidates(
     if candidates.len() == 1 {
         return WarlordResult {
             action: Some(candidates[0]),
-            value: warlord_value(context, root, root_player),
+            value: leaf(context, root, root_player),
             stats: WarlordStats {
                 completed_depth: 1,
                 attempted_depth: 1,
@@ -570,12 +612,13 @@ pub fn warlord_search_candidates(
 
     let max_depth = config.max_depth.max(1);
     let beam = config.beam.max(1);
-    let deadline = started + config.budget;
+    let deadline = if use_deadline {
+        Some(started + config.budget)
+    } else {
+        None
+    };
     let mut stats = WarlordStats::default();
     let mut outcomes = Vec::with_capacity(16);
-    let mut leaf = |ctx: &GameContext, pos: &Position, player: PlayerId| {
-        warlord_value(ctx, pos, player)
-    };
 
     // Depth 1 always completes (no timeout check) so we never fall back to an arbitrary move.
     stats.attempted_depth = 1;
@@ -591,7 +634,7 @@ pub fn warlord_search_candidates(
             None,
             &mut stats,
             &mut outcomes,
-            &mut leaf,
+            leaf,
         )
         .expect("depth 1 has no deadline");
         scored.push((score, action));
@@ -603,8 +646,10 @@ pub fn warlord_search_candidates(
     let mut ordered: Vec<Action> = scored.iter().map(|&(_, action)| action).collect();
 
     for depth in 2..=max_depth {
-        if Instant::now() >= deadline {
-            break;
+        if let Some(limit) = deadline {
+            if Instant::now() >= limit {
+                break;
+            }
         }
         stats.attempted_depth = depth;
         scored.clear();
@@ -617,10 +662,10 @@ pub fn warlord_search_candidates(
                 depth,
                 root_player,
                 beam,
-                Some(deadline),
+                deadline,
                 &mut stats,
                 &mut outcomes,
-                &mut leaf,
+                leaf,
             ) {
                 Ok(score) => scored.push((score, action)),
                 Err(Timeout) => {
@@ -1250,5 +1295,36 @@ mod tests {
         assert!(pruned
             .iter()
             .any(|a| matches!(a, Action::MoveRobber { tile, .. } if tile.get() == t_p2)));
+    }
+
+    #[test]
+    fn warlord_search_with_leaf_matches_warlord_search_at_fixed_depth() {
+        let (context, root) = initialize_base(4, NumberPlacement::OfficialSpiral, 7, 0).unwrap();
+        let baseline = warlord_search(
+            &context,
+            &root,
+            WarlordConfig {
+                budget: Duration::from_secs(10),
+                beam: WARLORD_DEFAULT_BEAM,
+                max_depth: 2,
+            },
+        );
+        let mut leaf = |ctx: &GameContext, pos: &Position, p: PlayerId| warlord_value(ctx, pos, p);
+        let custom = warlord_search_with_leaf(
+            &context,
+            &root,
+            WarlordConfig {
+                budget: Duration::ZERO,
+                beam: WARLORD_DEFAULT_BEAM,
+                max_depth: 2,
+            },
+            false,
+            &mut leaf,
+        );
+        assert_eq!(custom.action, baseline.action);
+        assert_eq!(custom.value, baseline.value);
+        assert_eq!(custom.stats.completed_depth, 2);
+        assert_eq!(custom.stats.nodes, baseline.stats.nodes);
+        assert_eq!(custom.stats.leaf_evals, baseline.stats.leaf_evals);
     }
 }

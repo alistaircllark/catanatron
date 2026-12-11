@@ -4,4 +4,6 @@
 
 mod fixture;
 
-pub use fixture::{check_record, import_state, ConformanceError, FixtureRecord, ImportError};
+pub use fixture::{
+    check_record, import_state, ConformanceError, FixtureRecord, FixtureState, ImportError,
+};

@@ -3,6 +3,30 @@
 Owner of design: Claude (Opus). Implementation: delegated coding agents.
 Results log: `docs/sage_experiments.md` (append-only, include negative results).
 
+## Revision (10 Dec 2026): build Sage on the Rust engine
+
+The Rust engine and Rust Warlord (`rust/crates/search/src/warlord.rs`,
+docs/rust_warlord_arena.md) make rollouts ~11-57x and Warlord search ~80x
+cheaper than Python, so everything below runs in Rust except training:
+
+| Piece | Where |
+|---|---|
+| QBench roots, rollouts, eval metrics | Rust: new crate `rust/crates/sage` (binaries `qbench-build`, `qbench-eval`) |
+| Rollout policy | Rust Warlord at depth 1 (deterministic, no deadline) |
+| Features (v1 set + every `warlord_value_terms` term, unweighted) | Rust, `sage::features` |
+| Training (logistic calibration + MLP residual, BCE + pairwise loss) | Python/torch, reading data that Rust writes as .npz or JSONL |
+| Inference | Rust: a hand-written dense MLP loaded from JSON, zero allocations per call |
+| Bot | `SageAgent` in Rust = Warlord search with the Sage leaf; exposed as `--policy sage` in the stdio bot, so it can play Python bots in `scripts/arena.py` |
+
+Common random numbers come from per-rollout seeds in the Rust RNG. The Python
+v1 net check (gate G0) stays: export its features from Rust and evaluate the
+same JSON model in Rust. Leaf evaluation may cost at most 3x Warlord's
+(Warlord: ~260k leaf evals/s per thread).
+
+Information: the Rust `Position` gives search perfect information. QBench and
+Rust-only tournaments are fine as long as every agent sees the same information. Arena games against Python
+bots go through the stdio import, which already hides hidden information.
+
 ## Why v1 failed (from docs/warlord_experiments.md)
 
 The v1 MLP (`warlord_features.py`, `train_value.py`) predicted winners well

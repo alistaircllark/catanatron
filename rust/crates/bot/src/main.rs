@@ -15,6 +15,7 @@ const PROTOCOL_VERSION: u64 = 1;
 enum Policy {
     Random,
     Rollout,
+    Warlord,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +23,8 @@ struct Config {
     policy: Policy,
     simulations: u32,
     budget_ms: u64,
+    beam: usize,
+    max_depth: u8,
     seed: u64,
     threads: u16,
     metrics: bool,
@@ -33,6 +36,8 @@ impl Default for Config {
             policy: Policy::Random,
             simulations: 1_000,
             budget_ms: 100,
+            beam: catanatron_search::WARLORD_DEFAULT_BEAM,
+            max_depth: catanatron_search::WARLORD_DEFAULT_MAX_DEPTH,
             seed: 0,
             threads: 1,
             metrics: false,
@@ -138,7 +143,9 @@ impl Bot {
                         .ok_or("before.state.map is missing")?
                         .clone(),
                 );
+                let import_started = Instant::now();
                 let imported = import::import(Value::Object(state), &game_id, &color, actions)?;
+                let import_elapsed = import_started.elapsed();
                 let _root = (&imported.context, &imported.position);
                 let choices = imported.offered;
                 if choices.is_empty() {
@@ -146,37 +153,73 @@ impl Bot {
                 }
                 let action = if choices.len() == 1 {
                     choices[0].clone()
-                } else if self.config.policy == Policy::Rollout {
-                    let deadline = Instant::now()
-                        + Duration::from_millis(self.config.budget_ms.saturating_sub(5));
-                    let typed: Vec<_> = choices.iter().map(|choice| choice.1).collect();
-                    let result = catanatron_search::flat_monte_carlo_until(
-                        &imported.context,
-                        &imported.position,
-                        &typed,
-                        self.config.simulations,
-                        self.config.seed.wrapping_add(self.decisions),
-                        catanatron_search::RolloutLimits::default(),
-                        || Instant::now() >= deadline,
-                    )
-                    .ok_or("rollout search received an empty menu")?;
-                    if self.config.metrics {
-                        eprintln!(
-                            "catanatron_search_metrics {{\"rollouts\":{},\"decision\":{}}}",
-                            result.total_samples, self.decisions
-                        );
-                    }
-                    choices
-                        .iter()
-                        .find(|choice| choice.1 == result.action)
-                        .cloned()
-                        .ok_or("search selected an unoffered action")?
                 } else {
-                    self.rng = self
-                        .rng
-                        .wrapping_mul(6_364_136_223_846_793_005)
-                        .wrapping_add(1);
-                    choices[(self.rng as usize) % choices.len()].clone()
+                    match self.config.policy {
+                        Policy::Rollout => {
+                            let deadline = Instant::now()
+                                + Duration::from_millis(self.config.budget_ms.saturating_sub(5));
+                            let typed: Vec<_> = choices.iter().map(|choice| choice.1).collect();
+                            let result = catanatron_search::flat_monte_carlo_until(
+                                &imported.context,
+                                &imported.position,
+                                &typed,
+                                self.config.simulations,
+                                self.config.seed.wrapping_add(self.decisions),
+                                catanatron_search::RolloutLimits::default(),
+                                || Instant::now() >= deadline,
+                            )
+                            .ok_or("rollout search received an empty menu")?;
+                            if self.config.metrics {
+                                eprintln!(
+                                    "catanatron_search_metrics {{\"rollouts\":{},\"decision\":{}}}",
+                                    result.total_samples, self.decisions
+                                );
+                            }
+                            choices
+                                .iter()
+                                .find(|choice| choice.1 == result.action)
+                                .cloned()
+                                .ok_or("search selected an unoffered action")?
+                        }
+                        Policy::Warlord => {
+                            let result = catanatron_search::warlord_search(
+                                &imported.context,
+                                &imported.position,
+                                catanatron_search::WarlordConfig {
+                                    budget: Duration::from_millis(self.config.budget_ms),
+                                    beam: self.config.beam,
+                                    max_depth: self.config.max_depth,
+                                },
+                            );
+                            let chosen = result
+                                .action
+                                .ok_or("warlord search received an empty menu")?;
+                            if self.config.metrics {
+                                eprintln!(
+                                    "catanatron_warlord_metrics {{\"decision\":{},\"import_us\":{},\"search_us\":{},\"completed_depth\":{},\"attempted_depth\":{},\"nodes\":{},\"leaf_evals\":{}}}",
+                                    self.decisions,
+                                    import_elapsed.as_micros(),
+                                    result.stats.elapsed.as_micros(),
+                                    result.stats.completed_depth,
+                                    result.stats.attempted_depth,
+                                    result.stats.nodes,
+                                    result.stats.leaf_evals,
+                                );
+                            }
+                            choices
+                                .iter()
+                                .find(|choice| choice.1 == chosen)
+                                .cloned()
+                                .ok_or("warlord search selected an unoffered action")?
+                        }
+                        Policy::Random => {
+                            self.rng = self
+                                .rng
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1);
+                            choices[(self.rng as usize) % choices.len()].clone()
+                        }
+                    }
                 };
                 self.decisions = self.decisions.wrapping_add(1);
                 Ok(Some(json!({"action": action.0})))
@@ -259,11 +302,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, String> {
                 config.policy = match value.as_str() {
                     "random" => Policy::Random,
                     "rollout" => Policy::Rollout,
-                    _ => return Err("--policy must be random or rollout".to_owned()),
+                    "warlord" => Policy::Warlord,
+                    _ => return Err("--policy must be random, rollout, or warlord".to_owned()),
                 }
             }
             "--simulations" => config.simulations = positive(&value, &flag)?,
             "--budget-ms" => config.budget_ms = positive(&value, &flag)?,
+            "--beam" => config.beam = positive(&value, &flag)?,
+            "--max-depth" => config.max_depth = positive(&value, &flag)?,
             "--seed" => {
                 config.seed = value
                     .parse()
@@ -379,5 +425,41 @@ mod tests {
         assert_eq!(config.seed, 7);
         assert!(parse_args(["--threads", "2"].into_iter().map(str::to_owned)).is_err());
         assert!(parse_args(["--simulations", "0"].into_iter().map(str::to_owned)).is_err());
+    }
+
+    #[test]
+    fn parses_warlord_options_with_defaults_and_overrides() {
+        let defaults = parse_args(["--policy", "warlord"].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(defaults.policy, Policy::Warlord);
+        assert_eq!(defaults.budget_ms, 100);
+        assert_eq!(defaults.beam, 6);
+        assert_eq!(defaults.max_depth, 6);
+
+        let custom = parse_args(
+            [
+                "--policy",
+                "warlord",
+                "--budget-ms",
+                "20",
+                "--beam",
+                "8",
+                "--max-depth",
+                "4",
+                "--metrics",
+                "true",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(custom.policy, Policy::Warlord);
+        assert_eq!(custom.budget_ms, 20);
+        assert_eq!(custom.beam, 8);
+        assert_eq!(custom.max_depth, 4);
+        assert!(custom.metrics);
+
+        assert!(parse_args(["--beam", "0"].into_iter().map(str::to_owned)).is_err());
+        assert!(parse_args(["--max-depth", "0"].into_iter().map(str::to_owned)).is_err());
+        assert!(parse_args(["--policy", "unknown"].into_iter().map(str::to_owned)).is_err());
     }
 }

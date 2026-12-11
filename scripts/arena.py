@@ -84,6 +84,37 @@ def _factories():
             k = float(k)
             self.value_fn = lambda g, c: hand(g, c) + (k * learned.logit(g, c) if g.winning_color() is None else 0.0)
 
+    from catanatron.players.stdio import StdioPlayer
+
+    rust_bot_bin = REPO_ROOT / "rust" / "target" / "release" / "catanatron-bot"
+
+    class RustWarlordPlayer(StdioPlayer):
+        """Rust Warlord over the stdio protocol. Args: budget_ms (100), beam (6), max_depth (6)."""
+
+        def __init__(self, color, budget_ms=100, beam=6, max_depth=6, timeout_ms=None):
+            budget_ms = int(budget_ms)
+            beam = int(beam)
+            max_depth = int(max_depth)
+            if not rust_bot_bin.is_file():
+                raise FileNotFoundError(
+                    f"Rust bot binary not found at {rust_bot_bin}; build it with "
+                    "`cargo build --release --manifest-path rust/Cargo.toml -p catanatron-bot`"
+                )
+            if timeout_ms is None:
+                timeout_ms = max(2000, budget_ms * 10)
+            self.COMMAND = [
+                str(rust_bot_bin),
+                "--policy",
+                "warlord",
+                "--budget-ms",
+                str(budget_ms),
+                "--beam",
+                str(beam),
+                "--max-depth",
+                str(max_depth),
+            ]
+            super().__init__(color, StdioPlayer.Params(timeout_ms=int(timeout_ms)))
+
     return {
         "WRES": WarlordResidual,
         "WLS": WarlordLearnedSetup,
@@ -101,6 +132,7 @@ def _factories():
         "HMCTS": HeuristicMCTSPlayer,
         "WARLORD": WarlordPlayer,
         "WNET": WarlordNetPlayer,
+        "RWARLORD": RustWarlordPlayer,
     }
 
 
@@ -117,22 +149,27 @@ def run_game(job):
     # seat_order[i] = index into specs that sits in seat i
     seated_specs = [specs[i] for i in seat_order]
     players = [build_player(s, COLORS[seat]) for seat, s in enumerate(seated_specs)]
-    start = time.time()
-    game = Game(players, seed=seed)
-    winner = game.play()
-    color_to_spec_idx = {COLORS[seat]: seat_order[seat] for seat in range(len(specs))}
-    vps = {
-        color_to_spec_idx[c]: get_actual_victory_points(game.state, c)
-        for c in game.state.colors
-    }
-    return {
-        "seed": seed,
-        "winner": None if winner is None else color_to_spec_idx[winner],
-        "first_seat_spec": seat_order[0],
-        "vps": vps,
-        "turns": game.state.num_turns,
-        "secs": time.time() - start,
-    }
+    try:
+        start = time.time()
+        game = Game(players, seed=seed)
+        winner = game.play()
+        color_to_spec_idx = {COLORS[seat]: seat_order[seat] for seat in range(len(specs))}
+        vps = {
+            color_to_spec_idx[c]: get_actual_victory_points(game.state, c)
+            for c in game.state.colors
+        }
+        return {
+            "seed": seed,
+            "winner": None if winner is None else color_to_spec_idx[winner],
+            "first_seat_spec": seat_order[0],
+            "vps": vps,
+            "turns": game.state.num_turns,
+            "secs": time.time() - start,
+        }
+    finally:
+        for player in players:
+            if hasattr(player, "close"):
+                player.close()
 
 
 def main():

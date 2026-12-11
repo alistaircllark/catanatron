@@ -27,6 +27,8 @@ const DEVELOPMENTS: [&str; 5] = [
     "ROAD_BUILDING",
     "VICTORY_POINT",
 ];
+const STARTING_RESOURCE_BANK: [u8; 5] = [19, 19, 19, 19, 19];
+const STARTING_DEV_DECK: [u8; 5] = [14, 2, 2, 2, 5];
 
 pub struct Imported {
     pub context: GameContext,
@@ -95,7 +97,7 @@ pub fn import(
 ) -> Result<Imported, String> {
     let state: Snapshot =
         serde_json::from_value(state).map_err(|error| format!("state: {error}"))?;
-    if state.schema_version != 1 {
+    if !matches!(state.schema_version, 1 | 2) {
         return Err(format!(
             "unsupported schema_version {}",
             state.schema_version
@@ -115,6 +117,7 @@ pub fn import(
         return Err("colors must be unique and include the bot color".to_owned());
     }
 
+    let bot_seat = seat(&state.colors, bot_color)?;
     let actor = indexed_player(
         &state.current_player_index,
         state.colors.len(),
@@ -131,8 +134,7 @@ pub fn import(
     position.turn_owner = owner;
     position.turns = u16_value(&state.num_turns, "num_turns")?;
     position.bank = counts(&state.resource_freqdeck, "resource_freqdeck")?;
-    position.dev_bank = named_map_counts(&state.development_listdeck, &DEVELOPMENTS)?;
-    import_players(&state, &mut position)?;
+    import_players(&state, bot_seat, &mut position)?;
     import_board(&state, &mut position)?;
     let (context, robber) = import_map(
         &state.map,
@@ -176,12 +178,55 @@ pub fn import(
     })
 }
 
-fn import_players(state: &Snapshot, position: &mut Position) -> Result<(), String> {
+fn import_players(
+    state: &Snapshot,
+    bot_seat: PlayerId,
+    position: &mut Position,
+) -> Result<(), String> {
+    let bot_index = usize::from(bot_seat.get());
+    let mut opp_resource_counts = [0_u8; 4];
+    let mut opp_dev_counts = [0_u8; 4];
+    let mut opp_visible_vps = [0_u8; 4];
+
     for index in 0..state.colors.len() {
         let prefix = format!("P{index}_");
         let player = &mut position.players[index];
-        player.hand = state_counts(&state.player_state, &prefix, &RESOURCES, "_IN_HAND")?;
-        player.dev = state_counts(&state.player_state, &prefix, &DEVELOPMENTS, "_IN_HAND")?;
+        if index == bot_index {
+            player.hand = state_counts(&state.player_state, &prefix, &RESOURCES, "_IN_HAND")?;
+            player.dev = state_counts(&state.player_state, &prefix, &DEVELOPMENTS, "_IN_HAND")?;
+            for (bit, card) in DEVELOPMENTS[..4].iter().enumerate() {
+                if bool_key(
+                    &state.player_state,
+                    &format!("{prefix}{card}_OWNED_AT_START"),
+                )? {
+                    player.eligible_dev_mask |= 1 << bit;
+                }
+            }
+        } else {
+            // Opponents' hands and unplayed dev cards are redacted in client_view;
+            // even if an unredacted snapshot is supplied, only aggregate counts are read
+            // so the bot never uses hidden opponent card identities.
+            opp_resource_counts[index] = opponent_total_count(
+                &state.player_state,
+                &prefix,
+                "NUM_RESOURCES_IN_HAND",
+                &RESOURCES,
+                "_IN_HAND",
+            )?;
+            opp_dev_counts[index] = opponent_total_count(
+                &state.player_state,
+                &prefix,
+                "NUM_DEVELOPMENT_CARDS_IN_HAND",
+                &DEVELOPMENTS,
+                "_IN_HAND",
+            )?;
+            opp_visible_vps[index] = state
+                .player_state
+                .get(&format!("{prefix}VICTORY_POINTS"))
+                .map(|v| u8_value(v, "VICTORY_POINTS"))
+                .transpose()?
+                .unwrap_or(0);
+        }
         player.pieces = state_counts(
             &state.player_state,
             &prefix,
@@ -193,14 +238,6 @@ fn import_players(state: &Snapshot, position: &mut Position) -> Result<(), Strin
             &format!("{prefix}HAS_PLAYED_DEVELOPMENT_CARD_IN_TURN"),
         )?;
         player.played_knights = number_key(&state.player_state, &format!("{prefix}PLAYED_KNIGHT"))?;
-        for (bit, card) in DEVELOPMENTS[..4].iter().enumerate() {
-            if bool_key(
-                &state.player_state,
-                &format!("{prefix}{card}_OWNED_AT_START"),
-            )? {
-                player.eligible_dev_mask |= 1 << bit;
-            }
-        }
         position.longest_road_lengths[index] = state
             .board
             .road_lengths
@@ -220,7 +257,248 @@ fn import_players(state: &Snapshot, position: &mut Position) -> Result<(), Strin
             return Err("board.road_color disagrees with P<i>_HAS_ROAD".to_owned());
         }
     }
+    import_fair_opponent_hands(state, bot_index, &opp_resource_counts, position)?;
+    import_fair_dev_pool(state, bot_index, &opp_dev_counts, &opp_visible_vps, position)?;
     Ok(())
+}
+
+/// Reconstructs opponent resource hands using only public information: the bank
+/// (`resource_freqdeck`), the bot's own hand, and each opponent's public card count.
+///
+/// In 2-player games this uniquely determines the single opponent's hand from public
+/// bank arithmetic. In 3-4 player games the aggregate opponent pool is apportioned
+/// proportionally to each opponent's hand size, preserving exact hand sizes (for robber
+/// legality and 7-discards) and exact aggregate holdings (for Monopoly) without any
+/// hidden per-opponent card identities.
+fn import_fair_opponent_hands(
+    state: &Snapshot,
+    bot_index: usize,
+    opp_resource_counts: &[u8; 4],
+    position: &mut Position,
+) -> Result<(), String> {
+    let my_hand = position.players[bot_index].hand;
+    let mut opp_pool = [0_u8; 5];
+    for r in 0..5 {
+        let accounted = position.bank[r].saturating_add(my_hand[r]);
+        if accounted > STARTING_RESOURCE_BANK[r] {
+            return Err(format!(
+                "bank + own hand exceeds starting supply for {}",
+                RESOURCES[r]
+            ));
+        }
+        opp_pool[r] = STARTING_RESOURCE_BANK[r] - accounted;
+    }
+
+    let pool_total: u16 = opp_pool.iter().map(|&c| u16::from(c)).sum();
+    let opp_total: u16 = (0..state.colors.len())
+        .filter(|&i| i != bot_index)
+        .map(|i| u16::from(opp_resource_counts[i]))
+        .sum();
+    if pool_total != opp_total {
+        return Err(format!(
+            "opponent resource count mismatch: bank implies {pool_total}, hand sizes sum to {opp_total}"
+        ));
+    }
+
+    let mut remaining_pool = opp_pool;
+    let mut remaining_total = opp_total;
+    for index in 0..state.colors.len() {
+        if index == bot_index {
+            continue;
+        }
+        let need = opp_resource_counts[index];
+        let mut hand = [0_u8; 5];
+        if need > 0 && remaining_total > 0 {
+            let need_u16 = u16::from(need);
+            let mut assigned = 0_u8;
+            let mut remainders = [(0_u16, 0_usize); 5];
+            for r in 0..5 {
+                let num = u16::from(remaining_pool[r]) * need_u16;
+                let floor = (num / remaining_total) as u8;
+                let rem = num % remaining_total;
+                hand[r] = floor.min(remaining_pool[r]);
+                assigned += hand[r];
+                remainders[r] = (rem, r);
+            }
+            remainders.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| remaining_pool[b.1].cmp(&remaining_pool[a.1]))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let mut shortfall = need - assigned;
+            for &(_, r) in &remainders {
+                if shortfall == 0 {
+                    break;
+                }
+                if hand[r] < remaining_pool[r] {
+                    hand[r] += 1;
+                    shortfall -= 1;
+                }
+            }
+            while shortfall > 0 {
+                if let Some(r) = (0..5).max_by_key(|&r| remaining_pool[r] - hand[r]) {
+                    hand[r] += 1;
+                    shortfall -= 1;
+                } else {
+                    break;
+                }
+            }
+            for r in 0..5 {
+                remaining_pool[r] -= hand[r];
+            }
+            remaining_total -= need_u16;
+        }
+        position.players[index].hand = hand;
+    }
+    Ok(())
+}
+
+/// Reconstructs `dev_bank` and opponent `dev` hands using ONLY the public unseen pool
+/// (`STARTING_DEV_DECK - all_played_devs - my_unplayed_devs`) and the scalar remaining
+/// deck size (`sum(development_listdeck.values())`).
+///
+/// `client_view` sends `development_listdeck` as per-card counts of the remaining deck,
+/// which leaks the aggregate multiset of opponents' unplayed dev cards by subtraction.
+/// Ignoring the per-card breakdown guarantees the Rust bot uses strictly the same unseen
+/// pool as Python's fixed `execute_spectrum`.
+fn import_fair_dev_pool(
+    state: &Snapshot,
+    bot_index: usize,
+    opp_dev_counts: &[u8; 4],
+    opp_visible_vps: &[u8; 4],
+    position: &mut Position,
+) -> Result<(), String> {
+    let mut deck_remaining_u16: u16 = 0;
+    for (name, value) in &state.development_listdeck {
+        if !DEVELOPMENTS.contains(&name.as_str()) {
+            return Err(format!("unknown development card {name:?}"));
+        }
+        deck_remaining_u16 += u16::from(u8_value(value, name)?);
+    }
+    let deck_remaining = u8::try_from(deck_remaining_u16)
+        .map_err(|_| "development_listdeck total exceeds u8".to_owned())?;
+
+    let mut played = [0_u8; 5];
+    for index in 0..state.colors.len() {
+        let prefix = format!("P{index}_PLAYED_");
+        for (card_idx, name) in DEVELOPMENTS.iter().enumerate() {
+            let count = state
+                .player_state
+                .get(&format!("{prefix}{name}"))
+                .map(|v| u8_value(v, name))
+                .transpose()?
+                .unwrap_or(0);
+            played[card_idx] = played[card_idx]
+                .checked_add(count)
+                .ok_or("played dev card count overflow")?;
+        }
+    }
+
+    let my_dev = position.players[bot_index].dev;
+    let mut unseen = [0_u8; 5];
+    for i in 0..5 {
+        let seen = played[i].saturating_add(my_dev[i]);
+        if seen > STARTING_DEV_DECK[i] {
+            return Err(format!(
+                "seen count {seen} exceeds starting dev deck for {}",
+                DEVELOPMENTS[i]
+            ));
+        }
+        unseen[i] = STARTING_DEV_DECK[i] - seen;
+    }
+
+    let unseen_total: u16 = unseen.iter().map(|&c| u16::from(c)).sum();
+    let opp_dev_total: u16 = (0..state.colors.len())
+        .filter(|&i| i != bot_index)
+        .map(|i| u16::from(opp_dev_counts[i]))
+        .sum();
+    if unseen_total != u16::from(deck_remaining) + opp_dev_total {
+        return Err(format!(
+            "unseen dev card count mismatch: unseen={unseen_total}, deck={deck_remaining} + opp={opp_dev_total}"
+        ));
+    }
+
+    for index in 0..state.colors.len() {
+        if index != bot_index {
+            position.players[index].dev = [0; 5];
+        }
+    }
+
+    if deck_remaining == 0 {
+        position.dev_bank = [0; 5];
+        return Ok(());
+    }
+
+    // Place VictoryPoint cards into dev_bank first so opponents receive synthetic VP cards
+    // only when unavoidable by pigeonhole (deck_remaining < unseen[VP]).
+    let mut dev_bank = [0_u8; 5];
+    let mut rem_bank = deck_remaining;
+    let vp_in_bank = unseen[4].min(rem_bank);
+    dev_bank[4] = vp_in_bank;
+    rem_bank -= vp_in_bank;
+    for i in 0..4 {
+        let take = unseen[i].min(rem_bank);
+        dev_bank[i] = take;
+        rem_bank -= take;
+    }
+    position.dev_bank = dev_bank;
+
+    let mut opp_pool = [0_u8; 5];
+    for i in 0..5 {
+        opp_pool[i] = unseen[i] - dev_bank[i];
+    }
+
+    let mut opp_cap = *opp_dev_counts;
+    opp_cap[bot_index] = 0;
+
+    // Assign any unavoidable VP cards to opponents with lowest visible VPs (< 9) so we
+    // never create a spurious terminal 10-VP enemy win during search.
+    let mut opponents: Vec<usize> = (0..state.colors.len())
+        .filter(|&i| i != bot_index)
+        .collect();
+    opponents.sort_by_key(|&i| opp_visible_vps[i]);
+    while opp_pool[4] > 0 {
+        let Some(&target) = opponents
+            .iter()
+            .find(|&&i| opp_cap[i] > 0 && opp_visible_vps[i] + position.players[i].dev[4] < 9)
+        else {
+            break;
+        };
+        position.players[target].dev[4] += 1;
+        opp_cap[target] -= 1;
+        opp_pool[4] -= 1;
+    }
+
+    for i in 0..4 {
+        let mut count = opp_pool[i];
+        for index in 0..state.colors.len() {
+            if index == bot_index || count == 0 {
+                continue;
+            }
+            let take = count.min(opp_cap[index]);
+            position.players[index].dev[i] += take;
+            opp_cap[index] -= take;
+            count -= take;
+        }
+    }
+    Ok(())
+}
+
+fn opponent_total_count<const N: usize>(
+    map: &HashMap<String, Value>,
+    prefix: &str,
+    total_key: &str,
+    names: &[&str; N],
+    suffix: &str,
+) -> Result<u8, String> {
+    if let Some(value) = map.get(&format!("{prefix}{total_key}")) {
+        return u8_value(value, total_key);
+    }
+    let mut sum = 0_u16;
+    for name in names {
+        sum += u16::from(number_key(map, &format!("{prefix}{name}{suffix}"))?);
+    }
+    u8::try_from(sum).map_err(|_| format!("{prefix}{total_key} overflow"))
 }
 
 fn import_board(state: &Snapshot, position: &mut Position) -> Result<(), String> {
@@ -538,20 +816,6 @@ fn state_counts<const N: usize>(
     }
     Ok(out)
 }
-fn named_map_counts<const N: usize>(
-    map: &HashMap<String, Value>,
-    names: &[&str; N],
-) -> Result<[u8; N], String> {
-    let mut out = [0; N];
-    for (index, name) in names.iter().enumerate() {
-        out[index] = map
-            .get(*name)
-            .map(|v| u8_value(v, name))
-            .transpose()?
-            .unwrap_or(0);
-    }
-    Ok(out)
-}
 fn counts<const N: usize>(values: &[Value], field: &str) -> Result<[u8; N], String> {
     if values.len() != N {
         return Err(format!("{field} must have {N} counts"));
@@ -732,5 +996,151 @@ mod tests {
                 .len(),
             18
         );
+    }
+
+    #[test]
+    fn fair_dev_pool_ignores_leaked_deck_composition() {
+        let make_snapshot = |deck: HashMap<String, Value>| Snapshot {
+            schema_version: 2,
+            game: Game {
+                id: "g1".to_owned(),
+                friendly_robber: false,
+            },
+            map: Map {
+                template: "BASE".to_owned(),
+                tiles: Vec::new(),
+            },
+            board: Board {
+                buildings: Vec::new(),
+                roads: Vec::new(),
+                robber_coordinate: [0, 0, 0],
+                road_lengths: HashMap::new(),
+                road_color: None,
+            },
+            colors: vec!["RED".to_owned(), "BLUE".to_owned()],
+            player_state: HashMap::from([
+                ("P0_PLAYED_KNIGHT".to_owned(), json!(2)),
+                ("P0_PLAYED_YEAR_OF_PLENTY".to_owned(), json!(0)),
+                ("P0_PLAYED_MONOPOLY".to_owned(), json!(1)),
+                ("P0_PLAYED_ROAD_BUILDING".to_owned(), json!(0)),
+                ("P0_PLAYED_VICTORY_POINT".to_owned(), json!(0)),
+                ("P1_PLAYED_KNIGHT".to_owned(), json!(1)),
+                ("P1_PLAYED_YEAR_OF_PLENTY".to_owned(), json!(0)),
+                ("P1_PLAYED_MONOPOLY".to_owned(), json!(0)),
+                ("P1_PLAYED_ROAD_BUILDING".to_owned(), json!(0)),
+                ("P1_PLAYED_VICTORY_POINT".to_owned(), json!(0)),
+            ]),
+            buildings_by_color: HashMap::new(),
+            resource_freqdeck: vec![json!(19); 5],
+            development_listdeck: deck,
+            num_turns: json!(10),
+            current_player_index: json!(0),
+            current_turn_index: json!(0),
+            current_prompt: "PLAY_TURN".to_owned(),
+            is_initial_build_phase: false,
+            discard_counts: vec![json!(0), json!(0)],
+            free_roads_available: json!(0),
+            current_trade: vec![json!(0); 11],
+            acceptees: vec![false, false],
+        };
+
+        // Starting deck [14, 2, 2, 2, 5] = 25.
+        // Played: 3 Knights, 1 Monopoly. Bot holds: 1 Knight, 1 VP.
+        // True unseen pool = [10, 2, 1, 2, 4] = 19.
+        // Opponent holds 3 unplayed cards -> remaining physical deck has 16 cards.
+        // Deck A leaks that opponent drew 3 VPs; Deck B leaks that opponent drew 3 Knights.
+        let deck_a = HashMap::from([
+            ("KNIGHT".to_owned(), json!(10)),
+            ("YEAR_OF_PLENTY".to_owned(), json!(2)),
+            ("MONOPOLY".to_owned(), json!(1)),
+            ("ROAD_BUILDING".to_owned(), json!(2)),
+            ("VICTORY_POINT".to_owned(), json!(1)),
+        ]);
+        let deck_b = HashMap::from([
+            ("KNIGHT".to_owned(), json!(7)),
+            ("YEAR_OF_PLENTY".to_owned(), json!(2)),
+            ("MONOPOLY".to_owned(), json!(1)),
+            ("ROAD_BUILDING".to_owned(), json!(2)),
+            ("VICTORY_POINT".to_owned(), json!(4)),
+        ]);
+
+        let mut pos_a = Position::new(2).unwrap();
+        pos_a.players[0].dev = [1, 0, 0, 0, 1];
+        let mut pos_b = Position::new(2).unwrap();
+        pos_b.players[0].dev = [1, 0, 0, 0, 1];
+
+        let opp_devs = [0, 3, 0, 0];
+        let opp_vps = [2, 9, 0, 0];
+        import_fair_dev_pool(&make_snapshot(deck_a), 0, &opp_devs, &opp_vps, &mut pos_a).unwrap();
+        import_fair_dev_pool(&make_snapshot(deck_b), 0, &opp_devs, &opp_vps, &mut pos_b).unwrap();
+
+        // Both leaked decks must map to the EXACT same imported dev_bank and opponent dev state.
+        assert_eq!(pos_a.dev_bank, pos_b.dev_bank);
+        assert_eq!(pos_a.players[1].dev, pos_b.players[1].dev);
+        assert_eq!(pos_a.dev_bank.iter().sum::<u8>(), 16);
+        assert_eq!(pos_a.players[1].dev.iter().sum::<u8>(), 3);
+        // Unseen pool = dev_bank + opp.dev = [10, 2, 1, 2, 4]
+        let mut unseen = [0_u8; 5];
+        for i in 0..5 {
+            unseen[i] = pos_a.dev_bank[i] + pos_a.players[1].dev[i];
+        }
+        assert_eq!(unseen, [10, 2, 1, 2, 4]);
+        // Opponent at 9 visible VPs must not receive a synthetic VP card.
+        assert_eq!(pos_a.players[1].dev[4], 0);
+    }
+
+    #[test]
+    fn fair_opponent_hands_conserve_bank_and_sizes() {
+        let snapshot = Snapshot {
+            schema_version: 2,
+            game: Game {
+                id: "g2".to_owned(),
+                friendly_robber: false,
+            },
+            map: Map {
+                template: "BASE".to_owned(),
+                tiles: Vec::new(),
+            },
+            board: Board {
+                buildings: Vec::new(),
+                roads: Vec::new(),
+                robber_coordinate: [0, 0, 0],
+                road_lengths: HashMap::new(),
+                road_color: None,
+            },
+            colors: vec![
+                "RED".to_owned(),
+                "BLUE".to_owned(),
+                "WHITE".to_owned(),
+                "ORANGE".to_owned(),
+            ],
+            player_state: HashMap::new(),
+            buildings_by_color: HashMap::new(),
+            resource_freqdeck: vec![json!(13), json!(16), json!(16), json!(17), json!(18)],
+            development_listdeck: HashMap::new(),
+            num_turns: json!(5),
+            current_player_index: json!(0),
+            current_turn_index: json!(0),
+            current_prompt: "PLAY_TURN".to_owned(),
+            is_initial_build_phase: false,
+            discard_counts: vec![json!(0); 4],
+            free_roads_available: json!(0),
+            current_trade: vec![json!(0); 11],
+            acceptees: vec![false; 4],
+        };
+        let mut pos = Position::new(4).unwrap();
+        pos.bank = [13, 16, 16, 17, 18]; // 15 total out of bank
+        pos.players[0].hand = [2, 1, 0, 0, 0]; // bot holds 3 -> opp_pool = [4, 2, 3, 2, 1] = 12
+        let opp_sizes = [0, 6, 4, 2];
+        import_fair_opponent_hands(&snapshot, 0, &opp_sizes, &mut pos).unwrap();
+
+        assert_eq!(pos.players[1].hand.iter().sum::<u8>(), 6);
+        assert_eq!(pos.players[2].hand.iter().sum::<u8>(), 4);
+        assert_eq!(pos.players[3].hand.iter().sum::<u8>(), 2);
+        let mut agg = [0_u8; 5];
+        for r in 0..5 {
+            agg[r] = pos.players[1].hand[r] + pos.players[2].hand[r] + pos.players[3].hand[r];
+        }
+        assert_eq!(agg, [4, 2, 3, 2, 1]);
     }
 }
